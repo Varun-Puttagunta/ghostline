@@ -57,7 +57,7 @@ for (const size of sizes.split(',')) {
   }
   await pg.close();
 }
-if (want('bench')) for (const size of ['portrait', 'desktop']) {
+if (only.includes('bench')) for (const size of ['portrait', 'desktop']) {
   const pg = await open(size, 2);
   const r = await pg.evaluate(() => {
     demo.R.setQuality('high'); // lock: no auto-downgrade while measuring

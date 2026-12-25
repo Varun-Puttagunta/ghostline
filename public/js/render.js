@@ -212,7 +212,7 @@ export function createRenderer(canvas) {
   let FONT = "'Barlow Condensed','Saira Condensed','Roboto Condensed','Arial Narrow',sans-serif";
 
   let W = 0, H = 0, dpr = 1, cssW = 0, cssH = 0;
-  let quality = 'high', qualityLocked = false, slowMs = 0;
+  let quality = 'high', qualityLocked = false, level = 0, winMs = 0, winN = 0, baseAvg = 0;
   let reduced = false;
   try {
     const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -240,10 +240,10 @@ export function createRenderer(canvas) {
   const BAR_WHITE = barGlow([255, 255, 255]);
   let sAccent = {}, sGhost = {};
   function setAccent(hue) {
-    accent = hsl(hue, 0.95, 0.6);
+    accent = hsl(hue, 0.95, hue > 212 && hue < 285 ? 0.69 : 0.6); // blues are perceptually dark
     accentHi = hsl(hue, 1, 0.8);
     // The ghost must never blend into the painted lines: violet by default, mint on violet days.
-    ghostRgb = hue > 225 && hue < 312 ? [150, 255, 214] : [190, 170, 255];
+    ghostRgb = hue > 208 && hue < 312 ? [150, 255, 214] : [190, 170, 255];
     PAL[4] = makePal(...accent);
     PAL[5] = makePal(...ghostRgb);
     glowAccent = glowSprite(accent, 96, 2);
@@ -341,6 +341,7 @@ export function createRenderer(canvas) {
 
   const at = (i, lat, out) => { i = mod(Math.round(i)); out[0] = T.cx[i] + T.nx[i] * lat; out[1] = T.cy[i] + T.ny[i] * lat; return out; };
   const _p = [0, 0];
+  let carK = 1; // car magnification, so it never drops below ~26 css px long on small landscape screens
   function chevron(path, i, lat, len, wid, thick) {
     // arrow-head strip pointing along the direction of travel
     i = mod(Math.round(i));
@@ -410,6 +411,7 @@ export function createRenderer(canvas) {
       if (c.r < 40) {
         const tight = c.r < 24, sp = Math.round((tight ? 5.2 : 8) / st);
         for (let i = c.i - Math.round((tight ? 14 : 6) / st); i < c.i + c.len * 0.9; i += sp) {
+          if (i < c.i && cornerBetween(mod(i), c)) continue; // no lead-in boards inside the previous bend
           const ch = chunkOf(i), j = mod(Math.round(i)), lat = -c.sg * (T.hw[j] + T.shoulder * 0.52);
           chevron(tight ? ch.chevB : ch.chevA, i, lat, 1.5, 1.05, 0.75);
           if (tight) chevron(ch.chevB, i + 1.7 / st, lat, 1.5, 1.05, 0.75);
@@ -469,6 +471,10 @@ export function createRenderer(canvas) {
       g.lineWidth = 0.5 + v * 0.5;
       g.beginPath(); g.arc(px, py, rad, a, a + L); g.stroke();
     }
+    g.setTransform(GROUND_PPM, 0, 0, GROUND_PPM, (GROUND_MARGIN - b.minX) * GROUND_PPM, (GROUND_MARGIN - b.minY) * GROUND_PPM);
+    g.globalAlpha = 0.24;
+    for (const p of posts) g.drawImage(glowAccent, p.x - 8, p.y - 8, 16, 16);
+    g.setTransform(GROUND_PPM, 0, 0, GROUND_PPM, 0, 0);
     g.globalCompositeOperation = 'source-over';
     g.globalAlpha = 1;
     // fade to the flat background colour so the image border never shows
@@ -511,7 +517,9 @@ export function createRenderer(canvas) {
       g.fillRect(-p.halfLen - 0.3, -p.halfWid - 0.3, p.halfLen * 2 + 0.6, p.halfWid * 2 + 0.6);
       g.restore();
     }
-    // light: soft bloom under the edge lines, pools under the posts
+    // light: soft bloom under the edge lines, pools under the posts. Clipped to the road so tiles stay opaque or
+    // empty (overlapping translucent borders would show as seams); the spill outside the wall is in the ground image.
+    g.clip(ring.wall, 'evenodd');
     g.globalCompositeOperation = 'lighter';
     g.lineJoin = 'round';
     g.strokeStyle = sAccent.faint;
@@ -598,7 +606,7 @@ export function createRenderer(canvas) {
     crashes = []; crashBins = []; cellCount = new Map();
     heat.d.fill(0); heat.max = 0; heatDirty = true;
     for (const c of list || []) register(c);
-    for (const t of trackTiles) t.markDirty = true;
+    for (const t of trackTiles) t.markDirty = !!(t.mark || crashBins[t.id]);
     decalRev++;
   }
   function addDecal(cr) {
@@ -824,7 +832,7 @@ export function createRenderer(canvas) {
       }
     }
     // metres visible ahead of the car; fewer in landscape, where height is scarce
-    const ahead = (portrait ? 70 : clamp(46 + cssH * 0.026, 50, 70)) * (1 + 0.2 * f) + cam.kick * (reduced ? 1.5 : 7);
+    const ahead = (portrait ? 70 : clamp(40 + cssH * 0.03, 48, 70)) * (1 + 0.2 * f) + cam.kick * (reduced ? 1.5 : 7);
     const ay = (portrait ? 0.62 : 0.66) + 0.08 * f;
     let z = (cssH * ay) / ahead;
     z = Math.min(z, cssW / 40); // never narrower than ~40 m
@@ -1083,7 +1091,7 @@ export function createRenderer(canvas) {
     }
     ctx.globalCompositeOperation = 'source-over';
     ctx.save();
-    ctx.translate(car.x, car.y); ctx.rotate(car.heading); ctx.scale(CAR_SX, CAR_SY);
+    ctx.translate(car.x, car.y); ctx.rotate(car.heading); ctx.scale(CAR_SX * carK, CAR_SY * carK);
     ctx.fillStyle = 'rgba(2,3,7,.62)'; ctx.fill(CAR_SHADOW);
     ctx.fillStyle = car.wrecked ? '#596072' : '#f7f9ff'; ctx.fill(CAR_BODY);
     ctx.fillStyle = car.wrecked ? '#30343f' : sAccent.solid; ctx.fill(CAR_STRIPE);
@@ -1110,7 +1118,7 @@ export function createRenderer(canvas) {
     ctx.globalCompositeOperation = 'lighter';
     ctx.globalAlpha = alpha * 0.5;
     ctx.drawImage(glowGhost, -5, -5, 10, 10);
-    ctx.rotate(g.heading); ctx.scale(CAR_SX, CAR_SY);
+    ctx.rotate(g.heading); ctx.scale(CAR_SX * carK, CAR_SY * carK);
     ctx.globalAlpha = alpha;
     ctx.fillStyle = sGhost.fill; ctx.fill(CAR_BODY);
     ctx.lineJoin = 'round';
@@ -1320,7 +1328,7 @@ export function createRenderer(canvas) {
     if (playerPath) {
       ctx.strokeStyle = sAccent.soft; ctx.lineWidth = 6 * px; ctx.stroke(playerPath);
       ctx.strokeStyle = sAccent.solid; ctx.lineWidth = 2.4 * px; ctx.stroke(playerPath);
-      ctx.strokeStyle = 'rgba(255,255,255,.75)'; ctx.lineWidth = 0.8 * px; ctx.stroke(playerPath);
+      ctx.strokeStyle = 'rgba(255,255,255,.4)'; ctx.lineWidth = 0.8 * px; ctx.stroke(playerPath);
     }
     if (ghostPath) { // dashed over the player's line, so both stay readable where they coincide
       ctx.strokeStyle = sGhost.soft; ctx.lineWidth = 5 * px; ctx.stroke(ghostPath);
@@ -1372,29 +1380,33 @@ export function createRenderer(canvas) {
   /* ------------------------------------------------------------ public */
   function resize() {
     const w = canvas.clientWidth || 0, h = canvas.clientHeight || 0;
-    dpr = Math.min(quality === 'low' ? 1.5 : 2, window.devicePixelRatio || 1);
+    dpr = Math.min(level === 0 ? 2 : level === 1 ? 1.5 : 1, window.devicePixelRatio || 1);
     const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
     cssW = w; cssH = h;
     if (bw !== canvas.width || bh !== canvas.height) { canvas.width = bw; canvas.height = bh; }
     W = bw; H = bh;
   }
-  function setQuality(q, auto = false) {
-    if (!auto) qualityLocked = true;
-    q = q === 'low' ? 'low' : 'high';
-    if (q === quality) return;
-    quality = q;
-    resize();
+  function setLevel(l) { level = l; quality = l ? 'low' : 'high'; resize(); }
+  function setQuality(q) { qualityLocked = true; setLevel(q === 'low' ? 1 : 0); } // manual choice stops auto-tuning
+  // Judge 1.5 s windows of race frames. Slow → DPR 1.5 with fewer particles, still slow → DPR 1. If even that did not
+  // help, the browser is capped (e.g. 30 Hz battery saver), so go back to full quality and stop trying.
+  function autoTune(dtMs) {
+    if (dtMs <= 0 || dtMs > 250) return;
+    winMs += dtMs; winN++;
+    if (winMs < 1500 || winN < 8) return;
+    const avg = winMs / winN;
+    winMs = winN = 0;
+    if (avg <= 20) return;
+    if (level === 0) { baseAvg = avg; setLevel(1); }
+    else if (level === 1) setLevel(2);
+    else { if (avg > baseAvg * 0.93) setLevel(0); qualityLocked = true; }
   }
 
   let lastMode = '';
   function frame(f) {
     if (!W || !H) { if (canvas.clientWidth) resize(); if (!W || !H) return; }
     let dtMs = Number.isFinite(f.dtMs) ? f.dtMs : 16.7;
-    // sustained slow frames → drop quality once (ignores tab switches and single hitches)
-    if (!qualityLocked && quality === 'high' && f.mode === 'race' && dtMs > 0 && dtMs < 120) {
-      slowMs = dtMs > 20 ? slowMs + dtMs : Math.max(0, slowMs - dtMs * 2);
-      if (slowMs > 2500) setQuality('low', true);
-    }
+    if (!qualityLocked && f.mode === 'race') autoTune(dtMs);
     const dt = clamp(dtMs, 0, 50) / 1000;
     clock += dt;
     if (f.mode !== lastMode) { camSnap = true; lastMode = f.mode; }
@@ -1422,6 +1434,7 @@ export function createRenderer(canvas) {
     else if (car || ghost) chaseCamera(car || ghost, dt, f.cameraMode === 'north');
     else attractCamera(null, dt);
 
+    carK = clamp(26 / (5 * cam.z), 1, 1.3);
     drawTrack();
     drawPads();
     drawGates();

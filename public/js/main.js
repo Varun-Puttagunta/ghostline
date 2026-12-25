@@ -86,7 +86,8 @@ const bestMs = () => (S.day?.best ? S.day.best.timeMs : null);
 function humans() {
   const list = S.net.entries.filter((e) => e.id !== S.net.myId && !knownBad(e));
   if (S.day?.best) {
-    list.push({ id: S.net.myId, name: profile.name, country: profile.country, timeMs: S.day.best.timeMs, replay: S.day.best.replay, v: SIM_VERSION });
+    const ts = S.net.entries.find((e) => e.id === S.net.myId)?.ts ?? 1;
+    list.push({ id: S.net.myId, name: profile.name, country: profile.country, ts, ...S.day.best, v: SIM_VERSION });
   }
   return list;
 }
@@ -156,7 +157,13 @@ function syncDecals() {
     renderer.setDecals(all);
   } else for (const c of fresh) { drawnCrashes.add(crashKey(c)); renderer.addDecal(c); }
 }
+let lastScrape = null;
 function rememberCrash(ev) {
+  if (ev.t === 'scrape') {
+    // sliding along a wall fires repeatedly; one mark per stretch of wall is enough
+    if (lastScrape && Math.hypot(ev.x - lastScrape.x, ev.y - lastScrape.y) < 8) return;
+    lastScrape = ev;
+  }
   const deg = ((Math.round((ev.h * 180) / Math.PI) % 360) + 360) % 360;
   const c = { x: Math.round(ev.x * 10), y: Math.round(ev.y * 10), h: deg, k: ev.t === 'wreck' ? 'w' : 's' };
   if (!drawnCrashes.has(crashKey(c))) { drawnCrashes.add(crashKey(c)); renderer.addDecal(c); }
@@ -213,7 +220,7 @@ function updateSafe() {
     s.top = $('mapbar').getBoundingClientRect().height - 14;
   } else if (S.screen === 'race') {
     s.top = $('hud').querySelector('.hud-top').getBoundingClientRect().bottom + 24;
-    if (input.touch && h > w) s.bottom = document.querySelector('.pad-d').offsetHeight + 26;
+    if (input.touch && h > w) s.bottom = document.querySelector('.pad-d').offsetHeight + 46;
     else if (input.touch) { s.left = 60; s.right = 60; } else s.bottom = 60;
   } else if (S.screen === 'finish') {
     const r = $('finish').getBoundingClientRect();
@@ -244,6 +251,7 @@ function startRace() {
   S.result = null;
   S.current = ghostForAttempt();
   S.day.attempts++;
+  lastScrape = null;
   hud.reset();
   if (S.current) {
     hud.setTarget(S.current.self ? 'RACING' : 'HUNTING', S.current.entry.name, S.current.entry.timeMs);
@@ -330,7 +338,8 @@ function finishLap(inputs, liveMs) {
     updateSafe();
   };
   if (busted) {
-    showStamp(passed > 1 ? before.filter((e) => e.timeMs > timeMs && e.id !== S.net.myId)[0]?.name || cur.label : cur.label, passed);
+    const names = before.filter((e) => e.id !== S.net.myId && e.timeMs > timeMs).slice(0, passed).map((e) => e.name);
+    showStamp(names.length > 3 ? `${names.slice(0, 2).join(', ')} +${names.length - 2}` : names.join(', '), passed);
     later(() => { show(); hideStamp(); if (next) audio.event('newTarget'); }, reducedMotion ? 700 : 1150);
   } else later(show, 380);
 }
@@ -599,7 +608,6 @@ async function loadDay(num) {
   const root = document.documentElement.style;
   root.setProperty('--accent', `hsl(${track.hue} 90% 62%)`);
   root.setProperty('--accent-dim', `hsl(${track.hue} 60% 30%)`);
-  if (renderer.ghostColor) root.setProperty('--ghost', renderer.ghostColor);
   $('t-track').textContent = track.name;
   await breathe();
 
@@ -623,6 +631,9 @@ async function loadDay(num) {
   audio.setSeed(track.seed);
   game.setTrack(track, S.bots.slice(0, 3).map((b) => decodeReplay(b.replay)));
   renderer.setDecals([]);
+  // the HUD speaks the renderer's colours: the ghost turns mint on days whose accent is close to violet
+  if (renderer.ghostColor) root.setProperty('--ghost', renderer.ghostColor);
+  renderer.tierColors?.slice(1, 4).forEach((c, i) => root.setProperty(`--t${i + 1}`, c));
   adoptOwnEntry();
   syncDecals();
   S.net.onChange(netChanged);
@@ -667,9 +678,9 @@ function everySecond() {
   if (S.ready && !S.dayOver && wantedDay() !== S.dayNum && !isOverridden()) {
     S.dayOver = true;
     if (S.screen === 'race') toast('Midnight UTC. Finish this lap, then a new circuit is up.', 4000);
-    else if (S.screen === 'finish') { toast('A new circuit is up', 4000); $('f-retry').firstElementChild.textContent = 'NEW CIRCUIT'; } else { closeSheet(true); goTitle(); }
+    else if (S.screen === 'finish') { toast('A new circuit is up', 4000); } else { closeSheet(true); goTitle(); }
   }
-  if (!S.dayOver) { const l = $('f-retry').firstElementChild; if (l.textContent !== 'RETRY') l.textContent = 'RETRY'; }
+  $('f-retry').firstElementChild.textContent = S.dayOver ? 'NEW CIRCUIT' : 'RETRY';
 }
 addEventListener('hashchange', () => { if (wantedDay() !== S.dayNum) { closeSheet(true); setScreen('title'); loadDay(wantedDay()).catch(fail); } });
 

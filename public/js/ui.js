@@ -170,7 +170,7 @@ export function renderFinish({ timeMs, isPB, prevBest, best, target, beat, board
   if (target) d.push(el('span', {}, `vs ${target.name} `, el('b', { class: timeMs < target.timeMs ? 'good' : 'bad' }, delta(timeMs - target.timeMs))));
   if (prevBest != null && !(target && target.id === myId)) {
     d.push(isPB
-      ? el('span', {}, el('b', { class: 'good' }, delta(timeMs - prevBest)), ' on your old best')
+      ? el('span', {}, el('b', { class: 'good' }, delta(timeMs - prevBest)), ' on your best')
       : el('span', {}, el('b', { class: 'bad' }, delta(timeMs - prevBest)), ' off your best'));
   }
   if (climbed || (isPB && passed > 0)) d.push(el('span', {}, el('b', { class: 'good' }, `▲ ${plural(prevRank === null ? passed : prevRank - rank, 'place')}`)));
@@ -327,9 +327,8 @@ export function countriesView({ humans, myCountry }) {
   rows.forEach((r, i) => root.append(el('div', { class: `row crow${r.country === myCountry ? ' me' : ''}` },
     el('span', { class: 'r' }, String(i + 1)),
     el('span', { class: 'f' }, flagEmoji(r.country)),
-    el('span', { class: 'n' }, countryName(r.country)),
-    el('time', {}, formatTime(r.avgMs)),
-    el('span', { class: 'g' }, plural(r.drivers ?? r.count, 'driver')))));
+    el('span', { class: 'n' }, countryName(r.country), el('small', {}, plural(r.drivers ?? r.count, 'driver'))),
+    el('time', {}, formatTime(r.avgMs)))));
   return root;
 }
 
