@@ -2,13 +2,19 @@
 // createAudio() is safe before any user gesture and no method ever throws.
 //
 // Graph:
-//   layers -> cont --\
-//   one-shots/echo ---> sfxBus --\
-//   music session -> duck -> musicBus -> master -> compressor -> soft ceiling -> destination
+//   engine / air / tyres / surface / brakes -> cont --\
+//   one-shots/echo ------------------------------------> sfxBus --\
+//   music session -> duck -> raceDuck -> musicBus ----------------> master -> compressor
+//                                                                   -> soft ceiling -> destination
+// The continuous layers are a fixed node graph; update() only retargets AudioParams.
 
 const MASTER_LEVEL = 0.8;
 const SFX_LEVEL = 1;
-const MUSIC_LEVEL = 0.6;
+const MUSIC_LEVEL = 0.5;
+const MUSIC_RACING = 0.7;  // extra music trim while the engine is running
+const TOP_SPEED = 93;      // m/s, DRS open
+// Speed at the top of each of the 8 gears (only used when the caller sends no rpm/gear).
+const GEAR_TOP = [19, 31, 42, 52, 61, 70, 80, TOP_SPEED];
 const LOOKAHEAD = 0.15;   // seconds of music scheduled ahead
 const TICK_MS = 30;
 const STALE_MS = 300;     // continuous layers fade if update() stops arriving
@@ -66,7 +72,9 @@ export function createAudio() {
   let lastUpdate = 0;
   let contLive = false;
   let resumeAt = -1e9;
-  let prevTier = 0;
+  let prevGear = 0;          // 0 = unknown
+  let lastShift = -1e9;
+  let lastShiftUp = null;
   const lastShot = new Map();
   const lastTarget = new Map();
 
@@ -105,9 +113,9 @@ export function createAudio() {
     o.start();
     return o;
   };
-  const loopNoise = (dest, offset) => {
+  const loopNoise = (dest, offset, buffer = n.noise) => {
     const s = ctx.createBufferSource();
-    s.buffer = n.noise;
+    s.buffer = buffer;
     s.loop = true;
     s.connect(dest);
     s.start(0, offset);
@@ -147,7 +155,8 @@ export function createAudio() {
     n.master = gainNode(MASTER_LEVEL, comp);
     n.sfxBus = gainNode(sfxOn ? SFX_LEVEL : 0, n.master);
     n.musicBus = gainNode(musicOn ? MUSIC_LEVEL : 0, n.master);
-    n.duck = gainNode(1, n.musicBus);
+    n.raceDuck = gainNode(1, n.musicBus);
+    n.duck = gainNode(1, n.raceDuck);
     n.cont = gainNode(0, n.sfxBus);
 
     // Shared noise buffer (2 s), created once.
@@ -170,37 +179,111 @@ export function createAudio() {
     damp.connect(gainNode(0.6, n.sfxBus));
 
     buildEngine();
+    buildAir();
     buildTyres();
-    buildCharge();
+    buildSurface();
+    buildBrakes();
+  }
+
+  function driveCurve() {
+    // Slightly asymmetric soft clipper: adds the even harmonics that make it rasp.
+    const len = 2049;
+    const c = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      const x = (i / (len - 1)) * 2 - 1;
+      c[i] = Math.tanh(2.6 * (x + 0.12)) - Math.tanh(2.6 * 0.12);
+    }
+    return c;
+  }
+
+  /** Sparse random pops: the overrun crackle, looped. */
+  function popBuffer() {
+    const rate = ctx.sampleRate;
+    const buf = ctx.createBuffer(1, Math.floor(rate * 2), rate);
+    const d = buf.getChannelData(0);
+    const r = mulberry(99);
+    for (let at = 0.01; at < 1.98; at += 0.012 + r() * r() * 0.11) {
+      const start = Math.floor(at * rate);
+      const amp = 0.3 + 0.7 * r();
+      const decay = rate * (0.0012 + r() * 0.004);
+      for (let i = 0; i < decay * 5 && start + i < d.length; i++) {
+        d[start + i] += amp * Math.exp(-i / decay) * (r() * 2 - 1);
+      }
+    }
+    return buf;
   }
 
   function buildEngine() {
-    const real = new Float32Array([0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    const imag = new Float32Array([0, 1, 0.55, 0.38, 0.22, 0.16, 0.09, 0.05, 0.035]);
+    const e = {};
+    const count = 24;
+    const real = new Float32Array(count);
+    const imag = new Float32Array(count);
+    // Saw-like stack with the 2nd, 3rd and 6th partials pushed up.
+    for (let k = 1; k < count; k++) imag[k] = (1 / Math.pow(k, 0.85)) * (k === 2 || k === 3 || k === 6 ? 1.5 : 1);
     const wave = ctx.createPeriodicWave(real, imag);
 
-    const e = {};
-    e.gain = gainNode(0, n.cont);
-    e.lp = filterNode('lowpass', 500, 1.4, e.gain);
-    const mix = gainNode(0.5, e.lp);
-    e.a = oscNode(wave, 85, mix);
-    e.b = oscNode(wave, 85, mix);
-    e.a.detune.value = -8;
-    e.b.detune.value = 9;
-    e.subGain = gainNode(0.45, e.gain);
-    e.sub = oscNode('sine', 42.5, e.subGain);
-    // Turbine whine, well inside phone-speaker range.
-    e.whineGain = gainNode(0, n.cont);
-    e.whine = oscNode('sine', 500, e.whineGain);
+    e.level = gainNode(0, n.cont);                 // throttle / speed loudness
+    e.cut = gainNode(1, e.level);                  // gear-change torque cut (scheduled, never via to())
+    e.lp = filterNode('lowpass', 1800, 0.8, e.cut); // brightness follows throttle
+    const hp = filterNode('highpass', 110, 0.6, e.lp);
 
-    // Boost: airy whoosh plus a bright overtone pair.
-    e.boost = gainNode(0, n.cont);
-    e.boostBp = filterNode('bandpass', 2200, 0.9, e.boost);
-    loopNoise(e.boostBp, 0.3);
-    const over = gainNode(0.16, e.boost);
-    e.o1 = oscNode('triangle', 600, over);
-    e.o2 = oscNode('sine', 902, over);
+    const shaper = ctx.createWaveShaper();
+    shaper.curve = driveCurve();
+    shaper.oversample = '2x';
+    shaper.connect(gainNode(0.42, hp));            // body
+    e.f1 = filterNode('bandpass', 950, 2.2);       // exhaust formant
+    e.f2 = filterNode('bandpass', 2300, 3.2);      // bark: what a phone speaker reproduces best
+    shaper.connect(e.f1);
+    shaper.connect(e.f2);
+    e.f1.connect(gainNode(0.75, hp));
+    e.f2.connect(gainNode(0.6, hp));
+
+    const drive = gainNode(0.6, shaper);
+    e.a = oscNode(wave, 130, gainNode(0.4, drive));
+    e.b = oscNode(wave, 130, gainNode(0.3, drive));
+    e.half = oscNode('sawtooth', 65, gainNode(0.22, drive));   // half order: V-engine growl
+    e.top = oscNode('square', 260, gainNode(0.08, drive));     // octave scream
+    e.a.detune.value = -7;
+    e.b.detune.value = 9;
+    // Roughness: a fast wobble on the pitch so it never sounds like a test tone.
+    const jitter = gainNode(14);
+    loopNoise(filterNode('lowpass', 45, 0.7, gainNode(9, jitter)), 0.7);
+    for (const o of [e.a, e.b, e.half, e.top]) jitter.connect(o.detune);
+    // Rev-match blip, in cents, summed into every engine oscillator.
+    if (ctx.createConstantSource) {
+      e.blip = ctx.createConstantSource();
+      e.blip.offset.value = 0;
+      for (const o of [e.a, e.b, e.half, e.top]) e.blip.connect(o.detune);
+      e.blip.start();
+    }
+
+    // Turbo / hybrid whine.
+    e.whineGain = gainNode(0, n.cont);
+    e.whine = oscNode('sine', 900, e.whineGain);
+    e.whine2 = oscNode('sine', 1356, gainNode(0.4, e.whineGain));
+
+    // Overrun crackle.
+    e.popGain = gainNode(0, n.cont);
+    const popBp = filterNode('bandpass', 1100, 0.8, e.popGain);
+    filterNode('lowpass', 320, 0.7, e.popGain);
+    const popSrc = gainNode(1);
+    popSrc.connect(popBp);
+    e.pops = loopNoise(popSrc, 0, popBuffer());
     n.engine = e;
+  }
+
+  function buildAir() {
+    const a = {};
+    a.gain = gainNode(0, n.cont);
+    a.lp = filterNode('lowpass', 900, 0.5, a.gain);
+    loopNoise(filterNode('highpass', 220, 0.5, a.lp), 0.2);
+    a.roadGain = gainNode(0, n.cont);
+    loopNoise(filterNode('lowpass', 190, 0.7, a.roadGain), 1.1);
+    // DRS: a narrow airy band that appears when the wing opens.
+    a.drsGain = gainNode(0, n.cont);
+    a.drsBp = filterNode('bandpass', 3200, 2.4, a.drsGain);
+    loopNoise(a.drsBp, 0.55);
+    n.air = a;
   }
 
   function buildTyres() {
@@ -208,54 +291,84 @@ export function createAudio() {
     const panner = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
     if (panner) panner.connect(n.cont);
     t.pan = panner ? panner.pan : null;
-    t.gain = gainNode(0, panner || n.cont);
-    // Flutter so the screech never sits still.
+    const dest = panner || n.cont;
+
+    // Scrub: broad hiss that follows slip angle.
+    t.scrubGain = gainNode(0, dest);
+    t.scrubBp = filterNode('bandpass', 800, 1.3, t.scrubGain);
+    loopNoise(t.scrubBp, 0.45);
+
+    // Rear slide: the singing screech, with flutter so it never sits still.
+    t.gain = gainNode(0, dest);
     const flutter = gainNode(1, t.gain);
-    t.bp1 = filterNode('bandpass', 1500, 7, flutter);
-    t.bp2 = filterNode('bandpass', 2450, 11, flutter);
+    t.bp1 = filterNode('bandpass', 1300, 8, flutter);
+    t.bp2 = filterNode('bandpass', 2150, 11, flutter);
     const src = gainNode(1);
     src.connect(t.bp1);
     src.connect(t.bp2);
     loopNoise(src, 0.9);
-    const l1 = gainNode(170);
+    const l1 = gainNode(150);
     oscNode('sine', 9.3, l1);
     l1.connect(t.bp1.frequency);
     l1.connect(t.bp2.frequency);
     const l2 = gainNode(0.22);
     oscNode('triangle', 23, l2);
     l2.connect(flutter.gain);
-    n.tyres = t;
 
-    // Shoulder: gritty rumble with a fast amplitude chop.
-    const u = {};
-    u.gain = gainNode(0, n.cont);
-    const chop = gainNode(0.65, u.gain);
-    const low = filterNode('lowpass', 260, 0.8, chop);
-    const mid = filterNode('bandpass', 720, 1.2);
-    mid.connect(gainNode(0.6, chop));
+    // Front lock-up: a harsher, pitched squeal plus grit.
+    t.lockGain = gainNode(0, n.cont);
+    const stutter = gainNode(0.75, t.lockGain);
+    const lockLp = filterNode('lowpass', 3400, 0.7, stutter);
+    t.lock1 = oscNode('sawtooth', 1020, gainNode(0.2, lockLp));
+    t.lock2 = oscNode('sawtooth', 1083, gainNode(0.16, lockLp));
+    loopNoise(filterNode('bandpass', 1750, 5, gainNode(1.4, stutter)), 1.7);
+    const l3 = gainNode(38);
+    oscNode('sine', 13, l3);
+    l3.connect(t.lock1.frequency);
+    l3.connect(t.lock2.frequency);
+    const l4 = gainNode(0.25);
+    oscNode('square', 31, l4);
+    l4.connect(stutter.gain);
+    n.tyres = t;
+  }
+
+  function buildSurface() {
+    // Kerb: low thumps at the rate the car crosses the kerb teeth.
+    const k = {};
+    k.gain = gainNode(0, n.cont);
+    const am = gainNode(0.5, k.gain);
+    k.thud = oscNode('triangle', 92, gainNode(0.75, am));
+    const knock = filterNode('bandpass', 430, 1.4, gainNode(0.9, am));
+    loopNoise(filterNode('lowpass', 700, 0.7, am), 0.15);
+    loopNoise(knock, 1.25);
+    const depth = gainNode(0.5);
+    k.rate = oscNode('square', 20, depth);
+    depth.connect(am.gain);
+    n.kerb = k;
+
+    // Run-off: grass / gravel rumble and hiss, chopped irregularly.
+    const g = {};
+    g.gain = gainNode(0, n.cont);
+    const chop = gainNode(0.7, g.gain);
+    const low = filterNode('lowpass', 300, 0.8, chop);
+    const mid = filterNode('bandpass', 750, 1.1, gainNode(0.7, chop));
+    const hiss = filterNode('highpass', 2800, 0.6, gainNode(0.2, chop));
     const s = gainNode(1);
     s.connect(low);
     s.connect(mid);
+    s.connect(hiss);
     loopNoise(s, 1.4);
-    const l3 = gainNode(0.35);
-    oscNode('square', 27, l3);
-    l3.connect(chop.gain);
-    n.rumble = u;
+    loopNoise(filterNode('lowpass', 32, 0.7, gainNode(13, chop.gain)), 0.33);
+    n.gravel = g;
   }
 
-  function buildCharge() {
-    const c = {};
-    c.gain = gainNode(0, n.cont);
-    const trem = gainNode(0.7, c.gain);
-    c.a = oscNode('sine', 440, trem);
-    const tri = gainNode(0.35, trem);
-    c.b = oscNode('triangle', 661, tri);
-    c.shimmerGain = gainNode(0, trem);
-    c.shimmer = oscNode('sine', 1760, c.shimmerGain);
-    const depth = gainNode(0.3);
-    c.lfo = oscNode('sine', 6, depth);
-    depth.connect(trem.gain);
-    n.charge = c;
+  function buildBrakes() {
+    const b = {};
+    b.gain = gainNode(0, n.cont);
+    b.bp = filterNode('bandpass', 4200, 2.5, b.gain);
+    loopNoise(b.bp, 0.8);
+    b.whistle = oscNode('sine', 2900, gainNode(0.1, b.gain));
+    n.brakes = b;
   }
 
   // ---------------------------------------------------------------- one-shot voices
@@ -328,16 +441,58 @@ export function createAudio() {
     p.setTargetAtTime(1, t + seconds, 0.25);
   }
 
+  /** Gear change: torque cut on the way up, throttle blip on the way down. */
+  function shiftFx(up) {
+    const e = n.engine;
+    const t = ctx.currentTime;
+    const now = nowMs();
+    if (up === lastShiftUp && now - lastShift < 90) return;   // event + gear detection: once
+    lastShift = now;
+    lastShiftUp = up;
+    const cut = e.cut.gain;
+    cut.cancelScheduledValues(t);
+    if (up) {
+      cut.setTargetAtTime(0.08, t, 0.004);
+      cut.setTargetAtTime(1, t + 0.048, 0.008);
+      noise({ t: t + 0.045, type: 'lowpass', f: 2600, f2: 500, g: 0.2, a: 0.002, dur: 0.07 });
+      tone({ t: t + 0.045, f: 190, f2: 80, g: 0.13, a: 0.002, dur: 0.06 });
+    } else {
+      cut.setTargetAtTime(1.35, t, 0.008);
+      cut.setTargetAtTime(1, t + 0.08, 0.035);
+      if (e.blip) {
+        const p = e.blip.offset;
+        p.cancelScheduledValues(t);
+        p.setTargetAtTime(300, t, 0.012);
+        p.setTargetAtTime(0, t + 0.055, 0.04);
+      }
+      noise({ t: t + 0.07, f: 900, q: 1.4, g: 0.12, a: 0.002, dur: 0.05 });
+    }
+  }
+
   const shots = {
     count(t) {
-      tone({ t, f: 660, g: 0.26, dur: 0.16 });
-      tone({ t, f: 1320, type: 'triangle', g: 0.07, dur: 0.08 });
+      // One start light coming on.
+      tone({ t, f: 523.3, g: 0.27, dur: 0.2 });
+      tone({ t, f: 1046.5, type: 'triangle', g: 0.09, dur: 0.14 });
     },
     go(t) {
-      tone({ t, f: 1320, g: 0.24, dur: 0.55, echo: 0.3 });
-      tone({ t, f: 660, type: 'triangle', g: 0.2, dur: 0.45 });
-      tone({ t, f: 1980, g: 0.08, dur: 0.35 });
-      noise({ t, f: 600, f2: 5000, g: 0.14, a: 0.05, dur: 0.4 });
+      // Lights out.
+      tone({ t, f: 1046.5, g: 0.27, dur: 0.7, echo: 0.3 });
+      tone({ t, f: 2093, type: 'triangle', g: 0.11, dur: 0.55 });
+      tone({ t, f: 523.3, type: 'triangle', g: 0.15, dur: 0.5 });
+      noise({ t, f: 600, f2: 5000, g: 0.12, a: 0.05, dur: 0.4 });
+    },
+    drs(t) {
+      tone({ t, f: 1760, type: 'square', g: 0.055, a: 0.002, dur: 0.05 });
+      tone({ t: t + 0.065, f: 2349, f2: 2637, type: 'square', g: 0.055, a: 0.002, dur: 0.08 });
+      noise({ t: t + 0.03, f: 1800, f2: 5200, q: 2, g: 0.07, a: 0.08, dur: 0.3 });
+    },
+    lock(t) {
+      noise({ t, f: 1900, f2: 1400, q: 7, g: 0.42, a: 0.006, dur: 0.17 });
+      tone({ t, f: 1150, f2: 880, type: 'sawtooth', g: 0.07, a: 0.006, dur: 0.15 });
+    },
+    shift(t, d) {
+      if (d && typeof d.up === 'boolean') shiftFx(d.up);
     },
     cp(t, d) {
       if (d && d.ahead === true) {
@@ -401,9 +556,14 @@ export function createAudio() {
     },
     wreck(t) {
       duck(0.3, 0.6);
-      noise({ t, type: 'lowpass', f: 7000, f2: 250, q: 0.7, g: 0.7, a: 0.002, dur: 0.6 });
-      noise({ t, f: 2100, q: 2, g: 0.35, dur: 0.14 });
-      noise({ t: t + 0.09, f: 3400, f2: 1500, q: 5, g: 0.22, dur: 0.22, echo: 0.3 });
+      const cut = n.engine.cut.gain;   // the engine dies under the impact
+      cut.cancelScheduledValues(ctx.currentTime);
+      cut.setTargetAtTime(0.12, ctx.currentTime, 0.02);
+      cut.setTargetAtTime(1, ctx.currentTime + 0.8, 0.15);
+      noise({ t, type: 'lowpass', f: 7000, f2: 250, q: 0.7, g: 0.75, a: 0.002, dur: 0.6 });
+      noise({ t, f: 2100, q: 2, g: 0.38, dur: 0.14 });
+      noise({ t: t + 0.09, f: 3400, f2: 1500, q: 5, g: 0.24, dur: 0.22, echo: 0.3 });   // carbon shards
+      noise({ t: t + 0.21, f: 5200, f2: 2600, q: 6, g: 0.14, dur: 0.16, echo: 0.4 });
       tone({ t, f: 140, f2: 34, g: 0.6, a: 0.002, dur: 0.42 });
       tone({ t, f: 330, f2: 52, type: 'sawtooth', g: 0.16, dur: 0.5 });
       tone({ t, f: 611, f2: 420, type: 'square', g: 0.07, dur: 0.18 });
@@ -414,28 +574,6 @@ export function createAudio() {
       noise({ t, f: 2300 + 900 * Math.random(), f2: 1500, q: 2.5, g: 0.2 + 0.45 * k, dur });
       tone({ t, f: 190 + 60 * Math.random(), f2: 120, type: 'sawtooth', g: 0.05 + 0.11 * k, dur });
       tone({ t, f: 1730 + 200 * Math.random(), type: 'square', g: 0.012 + 0.025 * k, dur: dur * 0.6 });
-    },
-    boost(t, d) {
-      const tier = Math.max(1, Math.min(3, Math.round(num(d && d.tier, 1))));
-      const dur = 0.25 + 0.13 * tier;
-      noise({ t, f: 500, f2: 2000 + 1100 * tier, q: 1.2, g: 0.2 + 0.08 * tier, a: 0.03, dur });
-      tone({ t, f: 110 + 30 * tier, f2: 330 + 180 * tier, type: 'sawtooth', g: 0.04 + 0.02 * tier, a: 0.02, dur });
-      tone({ t, f: 150, f2: 48, g: 0.18 + 0.08 * tier, dur: 0.22 });
-      if (tier >= 2) tone({ t: t + 0.03, f: 1320, f2: 2640, g: 0.06, dur: 0.3, echo: 0.3 });
-      if (tier >= 3) tone({ t: t + 0.08, f: 1980, f2: 3960, g: 0.055, dur: 0.35, echo: 0.5 });
-    },
-    pad(t) {
-      tone({ t, f: 260, f2: 2100, type: 'square', g: 0.085, dur: 0.16 });
-      tone({ t, f: 520, f2: 4200, g: 0.1, dur: 0.14, echo: 0.3 });
-      noise({ t, type: 'highpass', f: 3000, g: 0.11, dur: 0.18 });
-    },
-    tier(t, d) {
-      const tier = Math.max(1, Math.min(3, Math.round(num(d && d.tier, 1))));
-      // One, two or three pips: countable by ear.
-      const f = [1318.5, 1760, 2637][tier - 1];
-      for (let i = 0; i < tier; i++) {
-        tone({ t: t + i * 0.042, f, type: 'triangle', g: 0.25, a: 0.002, dur: 0.04 + (i === tier - 1 ? 0.05 : 0) });
-      }
     },
     offtrack(t) {
       tone({ t, f: 130, f2: 60, g: 0.3, dur: 0.16 });
@@ -536,8 +674,7 @@ export function createAudio() {
     try {
       if (!ctx || ctx.state !== 'running') return;
       if (contLive && nowMs() - lastUpdate > STALE_MS) {
-        contLive = false;
-        to(n.cont.gain, 0, 0.08);
+        silence(0.08);
       }
       const s = music;
       if (!s) return;
@@ -554,6 +691,14 @@ export function createAudio() {
 
   // ---------------------------------------------------------------- lifecycle
 
+  /** Fade out every continuous layer and forget the gear. */
+  function silence(tc) {
+    contLive = false;
+    prevGear = 0;
+    to(n.cont.gain, 0, tc);
+    to(n.raceDuck.gain, 1, 0.3);
+  }
+
   const quiet = (p) => { if (p && typeof p.catch === 'function') p.catch(() => {}); };
 
   function resume() {
@@ -568,8 +713,7 @@ export function createAudio() {
       try {
         if (!ctx) return;
         if (document.hidden) {
-          contLive = false;
-          to(n.cont.gain, 0, 0.01);
+          silence(0.01);
           stopMusic();
           quiet(ctx.suspend());
         } else {
@@ -626,69 +770,107 @@ export function createAudio() {
     syncMusic();
   }
 
+  function derivedDrive(speed) {
+    let g = 0;
+    while (g < 7 && speed >= GEAR_TOP[g]) g++;
+    const lo = g ? GEAR_TOP[g - 1] : 0;
+    const k = clamp01((speed - lo) / (GEAR_TOP[g] - lo));
+    return { gear: g + 1, rpm: g ? 0.48 + 0.52 * k : k };
+  }
+
   function update(state) {
     if (!ctx || !n || !state) return;
     lastUpdate = nowMs();
     const active = !!state.active;
     if (active && musicHalted) { musicHalted = false; syncMusic(); }
     if (!active || !sfxOn || ctx.state !== 'running') {
-      if (contLive) { contLive = false; to(n.cont.gain, 0, 0.08); }
-      prevTier = 0;
+      if (contLive) silence(0.08);
       return;
     }
-    if (!contLive) { contLive = true; to(n.cont.gain, 1, 0.05); }
+    if (!contLive) {
+      contLive = true;
+      to(n.cont.gain, 1, 0.05);
+      to(n.raceDuck.gain, MUSIC_RACING, 0.3);
+    }
 
-    const speed = Math.max(0, Math.min(70, Math.abs(num(state.speed))));
-    const v = clamp01(speed / 55);
-    const slip = num(state.slip);
-    const boost = clamp01(num(state.boost) / 0.3);
-    const shoulder = state.surface === 1;
+    const speed = Math.max(0, Math.min(TOP_SPEED + 7, Math.abs(num(state.speed))));
+    const v = clamp01(speed / TOP_SPEED);
+    const braking = !!state.braking;
+    const throttle = clamp01(num(state.throttle, braking ? 0 : 1));
+    const guess = derivedDrive(speed);
+    const rpm = clamp01(num(state.rpm, guess.rpm));
+    const known = Number.isFinite(state.gear) || !Number.isFinite(state.rpm);
+    const gear = known ? Math.max(1, Math.min(8, Math.round(num(state.gear, guess.gear)))) : 0;
+    if (gear && prevGear && gear !== prevGear) shiftFx(gear > prevGear);
+    prevGear = gear;
 
-    // Engine: four soft "gears" on top of a steady rise.
-    const gear = Math.min(3, Math.floor(speed / 14));
-    const frac = speed / 14 - gear;
-    const f = 82 + gear * 34 + frac * 66 + boost * 18;
+    // Engine
     const e = n.engine;
-    to(e.a.frequency, f, 0.045);
-    to(e.b.frequency, f, 0.055);
-    to(e.sub.frequency, f * 0.5, 0.05);
-    to(e.lp.frequency, 420 + 1900 * v + 900 * boost, 0.08);
-    to(e.gain.gain, 0.09 + 0.065 * v + 0.025 * boost, 0.08);
-    to(e.whine.frequency, 380 + 1250 * v + 200 * boost, 0.07);
-    to(e.whineGain.gain, 0.017 * v * v + 0.003 * v, 0.1);
-    to(e.boost.gain, 0.24 * boost, boost > 0 ? 0.04 : 0.15);
-    to(e.boostBp.frequency, 1500 + 1800 * v + 500 * boost, 0.2);
-    to(e.o1.frequency, f * 6, 0.05);
-    to(e.o2.frequency, f * 9.03, 0.05);
+    const f = 130 + 290 * rpm;
+    to(e.a.frequency, f, 0.012);
+    to(e.b.frequency, f, 0.014);
+    to(e.half.frequency, f * 0.5, 0.012);
+    to(e.top.frequency, f * 2, 0.012);
+    to(e.f1.frequency, 760 + 520 * rpm, 0.04);
+    to(e.f2.frequency, 1900 + 1100 * rpm, 0.04);
+    to(e.lp.frequency, 850 + 500 * rpm + throttle * (1500 + 2300 * rpm), 0.035);
+    // Quieter at the very top of the range so long straights don't tire the ear.
+    to(e.level.gain, (0.245 + 0.075 * rpm - 0.03 * v * v) * (0.45 + 0.55 * throttle), 0.03);
+
+    // Turbo spools up and down more slowly than the engine.
+    const spool = 0.35 * v + 0.65 * v * throttle;
+    to(e.whine.frequency, 700 + 2100 * spool, 0.18);
+    to(e.whine2.frequency, (700 + 2100 * spool) * 1.507, 0.18);
+    to(e.whineGain.gain, 0.02 * spool * spool + 0.003 * v, 0.2);
+
+    const overrun = clamp01((0.35 - throttle) / 0.35) * clamp01((speed - 15) / 25) * clamp01(rpm * 1.6);
+    to(e.popGain.gain, 0.42 * overrun, overrun > 0 ? 0.04 : 0.015);
+    to(e.pops.playbackRate, 0.8 + 0.7 * rpm, 0.1);
+
+    // Air and road
+    const drs = !!state.drs;
+    const a = n.air;
+    to(a.gain.gain, 0.15 * v * v * (drs ? 1.2 : 1), 0.12);
+    to(a.lp.frequency, 500 + 2600 * v + (drs ? 1500 : 0), 0.15);
+    to(a.roadGain.gain, 0.16 * v, 0.1);
+    to(a.drsGain.gain, drs ? 0.11 * v : 0, drs ? 0.08 : 0.05);
+    to(a.drsBp.frequency, drs ? 3600 : 2200, 0.25);
 
     // Tyres
+    const surface = num(state.surface);
+    const tarmac = surface !== 1;
+    const slip = num(state.slip);
     const mag = Math.abs(slip);
-    const moving = clamp01((speed - 4) / 12);
-    const skid = clamp01((mag - 0.07) / 0.45);
-    const screech = moving * Math.min(1, skid * (state.drifting ? 1 : 0.65) + (state.drifting ? 0.18 : 0));
+    const moving = clamp01((speed - 4) / 14);
+    const drifting = !!state.drifting;
+    const scrub = tarmac ? moving * clamp01((mag - 0.015) / 0.16) : 0;
+    const slide = tarmac ? moving * Math.min(1, clamp01((mag - 0.08) / 0.3) * 0.8 + (drifting ? 0.35 : 0)) : 0;
+    const lock = state.lock && tarmac ? clamp01((speed - 6) / 14) : 0;
     const t = n.tyres;
-    to(t.gain.gain, screech * 0.55 * (shoulder ? 0.35 : 1), 0.04);
-    to(t.bp1.frequency, 1150 + 500 * skid + 350 * v, 0.06);
-    to(t.bp2.frequency, 2150 + 600 * skid + 300 * v, 0.09);
-    if (t.pan) to(t.pan, -Math.sign(slip) * 0.3 * skid, 0.12);
-    to(n.rumble.gain.gain, shoulder ? 0.55 * clamp01(speed / 18) : 0, 0.05);
-
-    // Charge: each tier is a new pitch, faster tremolo and louder.
-    const charge = clamp01(num(state.charge));
-    const tier = Math.max(0, Math.min(3, Math.round(num(state.chargeTier))));
-    const charging = tier > 0 || charge > 0.01;
-    const c = n.charge;
-    const base = [392, 587.3, 880, 1318.5][tier] * (1 + 0.05 * charge);
-    const snap = tier !== prevTier ? 0.008 : 0.04;
-    prevTier = tier;
-    to(c.gain.gain, charging ? [0.022, 0.048, 0.062, 0.075][tier] : 0, charging ? 0.03 : 0.02);
-    if (charging) {
-      to(c.a.frequency, base, snap);
-      to(c.b.frequency, base * 1.502, snap);
-      to(c.shimmer.frequency, base * 2.005, snap);
-      to(c.shimmerGain.gain, [0, 0, 0.25, 0.55][tier], 0.03);
-      to(c.lfo.frequency, [5, 8, 13, 21][tier], 0.02);
+    to(t.scrubGain.gain, 0.2 * scrub, 0.05);
+    to(t.scrubBp.frequency, 650 + 500 * v + 250 * scrub, 0.07);
+    to(t.gain.gain, 0.42 * slide * (drifting ? 1 : 0.65), 0.04);
+    to(t.bp1.frequency, 1100 + 400 * slide + 300 * v, 0.06);
+    to(t.bp2.frequency, 1950 + 500 * slide + 300 * v, 0.09);
+    to(t.lockGain.gain, 0.2 * lock, lock > 0 ? 0.012 : 0.04);
+    if (lock) {
+      to(t.lock1.frequency, 880 + 260 * v, 0.08);
+      to(t.lock2.frequency, (880 + 260 * v) * 1.062, 0.08);
     }
+    if (t.pan) to(t.pan, -Math.sign(slip) * 0.35 * clamp01(mag / 0.3), 0.12);
+
+    // Surfaces
+    const roll = clamp01(speed / 20);
+    to(n.kerb.gain.gain, surface === 2 ? 0.27 * roll : 0, surface === 2 ? 0.012 : 0.04);
+    to(n.kerb.rate.frequency, Math.max(7, Math.min(42, speed / 2)), 0.05);
+    to(n.gravel.gain.gain, surface === 1 ? 0.45 * roll : 0, 0.05);
+
+    // Brakes
+    const bite = braking ? clamp01((speed - 12) / 45) : 0;
+    const b = n.brakes;
+    to(b.gain.gain, 0.1 * bite, bite > 0 ? 0.035 : 0.05);
+    to(b.bp.frequency, 3000 + 2200 * v, 0.08);
+    to(b.whistle.frequency, 2000 + 1500 * v, 0.08);
   }
 
   function event(name, data) {
@@ -701,19 +883,19 @@ export function createAudio() {
     const now = nowMs();
     // Don't queue sounds on a frozen context (they would all burst out on resume).
     if (ctx.state !== 'running' && now - resumeAt > 500) return;
-    const key = name === 'tier' || name === 'boost' ? name + (data && data.tier) : name;
-    const gap = name === 'scrape' ? 90 : 40;
-    if (now - (lastShot.get(key) ?? -1e9) < gap) return;
-    lastShot.set(key, now);
+    if (name !== 'shift') {   // shiftFx does its own de-duplication
+      const gap = name === 'scrape' ? 90 : name === 'lock' || name === 'drs' ? 180 : 40;
+      if (now - (lastShot.get(name) ?? -1e9) < gap) return;
+      lastShot.set(name, now);
+    }
     shots[name](ctx.currentTime + 0.005, data);
   }
 
   function stopAll() {
     musicHalted = true;
-    prevTier = 0;
+    prevGear = 0;
     if (!ctx || !n) return;
-    contLive = false;
-    to(n.cont.gain, 0, 0.02);
+    silence(0.02);
     stopMusic();
   }
 

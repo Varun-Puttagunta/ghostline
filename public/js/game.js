@@ -5,14 +5,17 @@ import { decodeReplay, MAX_TICKS, PATH_EVERY } from '../shared/replay.js';
 
 const TICK_MS = 1000 / TICK_HZ;
 const MAX_TICKS_PER_FRAME = 8;
-const COUNT_FIRST = [['3', 0], ['2', 300], ['1', 600]];
-const COUNT_FIRST_MS = 900;
-const COUNT_RETRY = [['READY', 0]];
+// five red lights come on one by one, then all go out; a retry starts with every light already on
+const COUNT_FIRST = [[1, 0], [2, 160], [3, 320], [4, 480], [5, 640]]; // [lights on, at ms]
+const COUNT_FIRST_MS = 950;
+const COUNT_RETRY = [[5, 0]];
 const COUNT_RETRY_MS = 450;
 const WRECK_MS = 620;
 const WRECK_SPEED = 0.35;
 const COAST_MS = 950;
 const TAU = Math.PI * 2;
+/** Car events that make a sound. A finish is left out: main decides what that sounds like. */
+const HEARD = new Set(['cp', 'wreck', 'scrape', 'offtrack', 'drs', 'lock', 'shift']);
 
 const lerpAngle = (a, b, t) => {
   let d = (b - a) % TAU;
@@ -39,7 +42,7 @@ function viewOf(r, alpha) {
 }
 
 /**
- * hooks: onCount(text), onGo(), onHud(car, timeMs, deltaMs|null, ghostCar), onEvent(ev), onWreck(), onWreckDone(),
+ * hooks: onCount(lights 1..5), onGo(), onHud(car, timeMs, deltaMs|null, ghostCar), onEvent(ev), onWreck(), onWreckDone(),
  *        onFinish(inputs, liveMs), onOverview(), onTimeout()
  */
 export function createGame({ renderer, audio, input, settings, hooks }) {
@@ -58,6 +61,7 @@ export function createGame({ renderer, audio, input, settings, hooks }) {
   let countMs = 0;
   let paused = false;
   let frozen = false; // a panel hides the canvas: stop drawing to save battery
+  let redraw = false; // one still frame while paused or frozen (a resize clears the canvas)
   let safe = {};
   let attract = [];
   let attractBots = [];
@@ -179,8 +183,8 @@ export function createGame({ renderer, audio, input, settings, hooks }) {
     const c = me.car;
 
     for (const ev of events) {
-      if (ev.t === 'finish') continue; // main decides what a finish sounds like
-      audio.event(ev.t, ev);
+      if (ev.t === 'finish') continue;
+      if (HEARD.has(ev.t)) audio.event(ev.t, ev);
       hooks.onEvent(ev);
     }
     if (mode === 'race') {
@@ -194,13 +198,15 @@ export function createGame({ renderer, audio, input, settings, hooks }) {
       }
     }
     audio.update({
-      speed: c.speed, slip: c.slip, drifting: c.drifting, charge: c.charge, chargeTier: c.chargeTier,
-      boost: c.boost, surface: c.surface, active: mode === 'count' || mode === 'race',
+      speed: c.speed, rpm: c.rpm ?? 0, gear: c.gear ?? 1, throttle: c.throttle ?? 1, braking: !!c.braking,
+      slip: c.slip, drifting: c.drifting, surface: c.surface, drs: !!c.drs, lock: !!c.lock,
+      active: mode === 'count' || mode === 'race',
     });
     const alpha = mode === 'count' ? 1 : acc / TICK_MS;
     renderer.frame({
       mode: 'race', car: viewOf(me, alpha), ghost: ghost && viewOf(ghost, alpha), ghostLabel, events,
       dtMs: mode === 'wreck' ? dt * 0.5 : dt, nowMs: last, cameraMode: settings.camera, safe,
+      lights: countStep,
     });
     if (mode === 'wreck' && clock > WRECK_MS) hooks.onWreckDone();
     else if (mode === 'coast' && clock > COAST_MS) hooks.onOverview();
@@ -224,9 +230,11 @@ export function createGame({ renderer, audio, input, settings, hooks }) {
     requestAnimationFrame(frame);
     const raw = last ? now - last : 16;
     last = now;
-    const dt = Math.min(raw, 250);
     input.poll();
-    if (!track || mode === 'idle' || paused || frozen) return;
+    const still = paused || frozen;
+    if (!track || mode === 'idle' || (still && !redraw)) return;
+    const dt = still ? 0 : Math.min(raw, 250);
+    redraw = false;
     clock += dt;
     if (mode === 'attract') {
       acc += Math.min(dt, 60);
@@ -264,6 +272,7 @@ export function createGame({ renderer, audio, input, settings, hooks }) {
       return true;
     },
     unpause() { paused = false; last = 0; },
+    redraw() { redraw = true; },
     freeze(on) { frozen = on; last = 0; },
     stop() { enter('idle'); },
     autopilot(inputs) { pilotNext = inputs; },

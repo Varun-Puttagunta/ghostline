@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <title>GHOSTLINE — Daily Lap</title>
-<meta name="claude:search" content="GHOSTLINE Daily Lap is a top-down browser drift racing game with one new procedurally generated circuit each day, the same for everyone. Players steer, drift and retry a 30-second lap, race the ghost of the driver ranked just above them, and climb a daily leaderboard with a country battle and a shareable lap card. Dark night-circuit look with glowing light trails. Similar genre: daily challenge time-trial arcade racer.">
-<meta name="description" content="One new night circuit a day, the same for the whole world. Hunt the ghost ranked just above you.">
+<meta name="claude:search" content="GHOSTLINE Daily Lap is a 3D open-wheel racing game for the browser with one new procedurally generated circuit each day, the same for everyone. Players steer, brake and retry a 30-second lap, race the ghost of the driver ranked just above them, and climb a daily leaderboard with a country battle and a shareable lap card. Chase, cockpit and top cameras, gears, shift lights and DRS straights. Similar genre: daily challenge time-trial formula-style racer.">
+<meta name="description" content="One new 3D circuit a day, the same for the whole world. Hunt the ghost ranked just above you.">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#04060b">
 <meta name="color-scheme" content="dark">
@@ -16,6 +16,7 @@
 <link rel="modulepreload" href="./js/main.js">
 <link rel="modulepreload" href="./js/game.js">
 <link rel="modulepreload" href="./js/render.js">
+<link rel="modulepreload" href="./vendor/three.module.min.js">
 <link rel="modulepreload" href="./shared/track.js">
 <link rel="modulepreload" href="./shared/bot.js">
 <link rel="modulepreload" href="./shared/sim.js">
@@ -37,7 +38,7 @@
 <div id="touch" aria-hidden="true">
   <div class="pad pad-l"><svg><use href="#i-left"/></svg></div>
   <div class="pad pad-r"><svg><use href="#i-right"/></svg></div>
-  <div class="pad pad-d"><span>DRIFT</span></div>
+  <div class="pad pad-b"><span>BRAKE</span></div>
 </div>
 
 <section id="hud" aria-label="Race">
@@ -50,10 +51,17 @@
       <button class="icon" id="btn-menu" aria-label="Back to title (Esc)"><svg><use href="#i-menu"/></svg></button>
     </div>
   </div>
-  <div class="charge" aria-hidden="true"><i class="charge-fill"></i><u></u><u></u></div>
-  <div class="speed" aria-hidden="true"><b id="hud-speed">0</b> km/h</div>
-  <p class="keys">← → steer · SPACE drift · R retry</p>
+  <div id="dash" aria-hidden="true">
+    <div class="leds"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    <div class="dials">
+      <b id="hud-gear">1</b>
+      <p class="spd"><b id="hud-speed">0</b><small>km/h</small></p>
+      <p class="lamps"><span id="hud-drs">DRS</span><span id="hud-brake">BRAKE</span></p>
+    </div>
+  </div>
+  <p class="keys">← → steer · ↓ or SPACE brake · R retry</p>
   <p id="hud-tip" role="status"></p>
+  <div class="gantry" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
   <div id="count" aria-hidden="true"></div>
 </section>
 

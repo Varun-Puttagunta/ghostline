@@ -67,7 +67,8 @@ export function decodeReplay(str) {
   return out.slice(0, n);
 }
 
-/** Re-simulate. Path sample k is the pose at tick k * PATH_EVERY (sample 0 = spawn). */
+/** Re-simulate. Path sample k is the pose at tick k * PATH_EVERY (sample 0 = spawn).
+ *  pflag: bit0 braking, bit1 DRS open, bit2 off the road (surface 1). */
 export function analyzeReplay(track, inputs) {
   const car = createCar(track);
   const max = Math.min(inputs.length, MAX_TICKS);
@@ -79,7 +80,7 @@ export function analyzeReplay(track, inputs) {
   let k = 0, reached = 0;
   const sample = () => {
     px[k] = car.x; py[k] = car.y; ph[k] = car.heading;
-    pflag[k] = (car.drifting ? 1 : 0) | (car.boost > 0 ? 2 : 0) | (car.chargeTier << 2);
+    pflag[k] = (car.braking ? 1 : 0) | (car.drs ? 2 : 0) | (car.surface === 1 ? 4 : 0);
     k++;
   };
   sample();

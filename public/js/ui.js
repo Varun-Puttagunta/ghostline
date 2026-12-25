@@ -91,12 +91,32 @@ export function clockText(ms) {
 export function createHud() {
   const time = $('hud-time'), dl = $('hud-delta'), split = $('hud-split'), speed = $('hud-speed'), count = $('count');
   const me = document.querySelector('.rail-me'), gh = document.querySelector('.rail-ghost');
-  const charge = document.querySelector('.charge'), fill = document.querySelector('.charge-fill');
+  const dash = $('dash'), gear = $('hud-gear'), leds = [...dash.querySelectorAll('.leds i')];
+  const drs = $('hud-drs'), brk = $('hud-brake'), gantry = [...document.querySelectorAll('.gantry i')];
   const hunt = $('hud-hunt');
   const tip = $('hud-tip');
   let lastDelta = 0;
   let tipTimer = 0;
   let frame = 0;
+  let lit = -1;
+
+  /** Revs fall to 0.63–0.87 after an upshift and top out near 0.985: the lights fill over the last stretch. */
+  function instruments(car) {
+    const v = car.speed;
+    const g = car.gear ?? Math.min(8, 1 + Math.floor(v / 11));
+    const rpm = car.wrecked ? 0 : car.rpm ?? Math.min(1, 0.45 + 0.55 * (v / 11 - (g - 1)));
+    const n = Math.max(0, Math.min(leds.length, Math.round(((rpm - 0.8) / 0.165) * leds.length)));
+    if (n !== lit) {
+      lit = n;
+      leds.forEach((l, i) => l.classList.toggle('on', i < n));
+      dash.classList.toggle('limit', n === leds.length);
+    }
+    text(gear, String(g));
+    if (frame++ % 4 === 0) text(speed, String(Math.round(v * 3.6)));
+    drs.classList.toggle('on', !!car.drs);
+    brk.classList.toggle('on', !!car.braking && !car.wrecked);
+    brk.classList.toggle('lock', !!car.lock && !car.wrecked);
+  }
 
   return {
     setTarget(label, name, timeMs) {
@@ -117,13 +137,7 @@ export function createHud() {
       me.style.transform = `scaleX(${(car.progress / length).toFixed(4)})`;
       gh.hidden = !ghost;
       if (ghost) gh.style.transform = `translateX(${((ghost.progress / length) * 100).toFixed(2)}%)`;
-      if (frame++ % 5 === 0) text(speed, String(Math.round(car.speed * 3.6)));
-      const on = car.drifting && !car.wrecked;
-      charge.classList.toggle('on', on);
-      if (on) {
-        fill.style.transform = `scaleX(${car.charge.toFixed(3)})`;
-        charge.dataset.tier = car.chargeTier;
-      }
+      instruments(car);
     },
     split(n, d) {
       split.classList.remove('show');
@@ -141,6 +155,11 @@ export function createHud() {
       void count.offsetWidth;
       count.className = cls;
     },
+    /** Start lights: `n` of five on; 0 puts them out. */
+    lights(n) {
+      gantry[0].parentElement.classList.toggle('show', n > 0);
+      gantry.forEach((l, i) => l.classList.toggle('on', i < n));
+    },
     tip(s, ms = 4200) {
       clearTimeout(tipTimer);
       tip.classList.toggle('show', !!s);
@@ -149,7 +168,8 @@ export function createHud() {
     reset() {
       dl.hidden = true;
       split.classList.remove('show');
-      charge.classList.remove('on');
+      this.lights(0);
+      this.count('');
     },
   };
 }
@@ -198,6 +218,7 @@ export function renderFinish({ timeMs, isPB, prevBest, best, target, beat, board
 export function showStamp(name, count) {
   const s = $('stamp');
   s.classList.remove('out');
+  s.classList.toggle('many', count > 1);
   text(s.querySelector('.stamp-a'), count > 1 ? `${count} GHOSTS` : 'GHOST');
   text(s.querySelector('s'), name);
   s.hidden = true;
@@ -360,14 +381,14 @@ export function settingsView({ profile, settings, touch, onProfile, onSettings }
     el('div', { class: 'field' }, el('label', { id: 's-country-l' }, 'Racing for'), country),
     segmented('Sound effects', onOff, settings.sfx, (v) => onSettings({ sfx: v })),
     segmented('Music', onOff, settings.music, (v) => onSettings({ music: v })),
-    segmented('Camera', [['chase', 'Chase'], ['north', 'North up']], settings.camera, (v) => onSettings({ camera: v })),
-    touch && segmented('Touch controls', [['split', 'Drift right'], ['mirror', 'Drift left'], ['sides', 'Drift centre']], settings.touch, (v) => onSettings({ touch: v })),
+    segmented(touch ? 'Camera' : 'Camera (C while racing)', [['chase', 'Chase'], ['cockpit', 'Cockpit'], ['top', 'Top']], settings.camera, (v) => onSettings({ camera: v })),
+    touch && segmented('Touch controls', [['split', 'Brake right'], ['mirror', 'Brake left'], ['sides', 'Brake centre']], settings.touch, (v) => onSettings({ touch: v })),
     el('div', { class: 'how' },
       el('h3', {}, 'How to play'),
-      el('p', {}, 'The throttle is automatic. You steer and drift.'),
-      el('p', {}, 'Hold DRIFT and steer to slide through tight corners. Hold it longer for a bigger boost when you let go.'),
-      el('p', {}, 'Hold DRIFT without steering to brake. Clipping a wall costs speed and any boost you had. Hit one head-on at speed and the lap is over.'),
-      el('div', { class: 'tiers' }, ...[1, 2, 3].map((t) => el('span', { style: `background:var(--t${t})` }, ['Short', 'Long', 'Full'][t - 1] + ' boost')))));
+      el('p', {}, 'The throttle is automatic — you steer and brake.'),
+      el('p', {}, 'Brake in a straight line before slow corners, then turn in. Fast sweepers are flat out.'),
+      el('p', {}, 'Kerbs are fine, grass is slow. Clip a wall and you lose speed; hit one head-on at speed and the lap is over.'),
+      el('p', {}, 'DRS opens by itself on marked straights.')));
 }
 
 /** @param {{render:()=>HTMLCanvasElement, text:string, url:string, dayNum:number}} o */

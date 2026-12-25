@@ -16,7 +16,22 @@ const chromium = pw.chromium || pw.default.chromium;
 const base = process.argv[2];
 if (!base) { console.error('usage: node tests/e2e.mjs <baseUrl>'); process.exit(2); }
 
-const browser = await chromium.launch();
+/** The game draws with WebGL; a headless browser without a GPU may need software rendering switched on. */
+async function launch() {
+  const hasWebGL = async (b) => {
+    const p = await b.newPage();
+    const ok = await p.evaluate(() => { try { return !!document.createElement('canvas').getContext('webgl2'); } catch { return false; } });
+    await p.close();
+    return ok;
+  };
+  const plain = await chromium.launch();
+  if (await hasWebGL(plain)) return plain;
+  await plain.close();
+  const soft = await chromium.launch({ args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
+  if (!(await hasWebGL(soft))) console.warn('  no WebGL in this browser: the fallback renderer is under test');
+  return soft;
+}
+const browser = await launch();
 const problems = [];
 let step = '';
 const say = (s) => { step = s; console.log('·', s); };
@@ -32,7 +47,7 @@ async function open(ctx, hash = '') {
     problems.push(`console: ${m.text()} (${url})`);
   });
   await page.goto(base + hash);
-  await page.waitForFunction(() => window.__gl?.state.ready, null, { timeout: 30000 });
+  await page.waitForFunction(() => window.__gl?.state.ready, null, { timeout: 90000 });
   return page;
 }
 const S = (page, fn, arg) => page.evaluate(fn, arg);
@@ -40,7 +55,7 @@ const visible = (page, sel) => page.waitForSelector(sel, { state: 'visible', tim
 
 /** Let bot `i` drive the next lap, fast-forwarded. */
 async function botLap(page, i, key = 'KeyR') {
-  const want = await S(page, (n) => { __gl.game.timeScale = 12; return __gl.autopilot(n).timeMs; }, i);
+  const want = await S(page, (n) => { __gl.game.timeScale = 24; return __gl.autopilot(n).timeMs; }, i);
   await page.keyboard.press(key);
   await page.waitForFunction(() => __gl.state.screen === 'race', null, { timeout: 5000 });
   await page.waitForFunction(() => __gl.state.screen === 'finish' && !document.querySelector('#finish.guard'), null, { timeout: 90000 });
@@ -65,13 +80,34 @@ try {
   const size = await S(page, () => __gl.state.bots.length);
   assert.ok(size >= 5, `bots fill the board (${size})`);
 
-  say('keyboard: LEFT turns the car to the driver’s left on screen');
+  assert.ok(await S(page, () => !!__gl.renderer.impl), 'the renderer started');
+
+  say('keyboard: the car accelerates by itself; the brake slows it; the HUD follows');
   await S(page, () => document.activeElement.blur());
   await page.keyboard.press('Enter');
-  await page.waitForFunction(() => __gl.game.mode === 'race' && __gl.game.car.speed > 6, null, { timeout: 15000 });
+  await page.waitForFunction(() => __gl.game.mode === 'race' && __gl.game.car.speed > 32, null, { timeout: 60000 });
+  const dash = await S(page, () => ({ gear: +document.querySelector('#hud-gear').textContent, kmh: +document.querySelector('#hud-speed').textContent }));
+  assert.ok(dash.gear >= 2 && dash.gear <= 8, `gear on the HUD (${dash.gear})`);
+  assert.ok(dash.kmh > 60 && dash.kmh < 350, `speed on the HUD (${dash.kmh})`);
+  assert.equal(await page.isVisible('#dash'), true);
+  await page.keyboard.down('ArrowDown');
+  await page.waitForFunction(() => __gl.game.car.braking && document.querySelector('#hud-brake').classList.contains('on'), null, { timeout: 15000 });
+  await page.waitForFunction(() => __gl.game.car.speed < 18, null, { timeout: 30000 });
+  await page.keyboard.up('ArrowDown');
+  await page.waitForFunction(() => !__gl.game.car.braking && __gl.game.car.speed > 20, null, { timeout: 30000 });
+
+  say('C cycles the cameras');
+  for (const cam of ['cockpit', 'top', 'chase']) {
+    await page.keyboard.press('KeyC');
+    assert.equal(await S(page, () => __gl.settings.camera), cam);
+  }
+
+  say('keyboard: LEFT turns the car to the driver’s left on screen');
+  await page.keyboard.press('KeyR');
+  await page.waitForFunction(() => __gl.game.mode === 'race' && __gl.game.car.speed > 6 && __gl.game.car.tick < 600, null, { timeout: 30000 });
   const h0 = await S(page, () => __gl.game.car.heading);
   await page.keyboard.down('ArrowLeft');
-  await page.waitForFunction((h) => Math.abs(__gl.game.car.heading - h) > 0.15, h0);
+  await page.waitForFunction((h) => Math.abs(__gl.game.car.heading - h) > 0.15, h0, { timeout: 30000 });
   const h1 = await S(page, () => __gl.game.car.heading);
   await page.keyboard.up('ArrowLeft');
   assert.ok(Math.sin(h1 - h0) < 0, 'canvas y points down, so a left turn lowers the heading');
@@ -100,8 +136,8 @@ try {
     seen();
   });
   await page.keyboard.press('KeyR');
-  await page.waitForFunction(() => window.__modes.includes('wreck'), null, { timeout: 30000 });
-  await page.waitForFunction(() => __gl.state.day.attempts > window.__attempt && ['count', 'race'].includes(__gl.game.mode), null, { timeout: 8000 });
+  await page.waitForFunction(() => window.__modes.includes('wreck'), null, { timeout: 90000 });
+  await page.waitForFunction(() => __gl.state.day.attempts > window.__attempt && ['count', 'race'].includes(__gl.game.mode), null, { timeout: 30000 });
   assert.ok(await S(page, () => window.__modes.includes('wreck')), 'hit a wall hard enough to wreck');
   const mark = await S(page, () => __gl.state.day.crashes.find((c) => c.k === 'w'));
   assert.ok(Number.isInteger(mark.x) && Number.isInteger(mark.y) && mark.h >= 0 && mark.h < 360);
@@ -156,7 +192,7 @@ try {
   assert.equal(await page.locator('#sheet .row').count(), await S(page, () => __gl.board.length));
   await page.locator('#sheet .row').first().click();
   await page.click('.row-act button');
-  await page.waitForFunction(() => __gl.game.mode === 'race');
+  await page.waitForFunction(() => __gl.game.mode === 'race', null, { timeout: 30000 });
   assert.equal(await page.textContent('#hud-hunt b'), await S(page, () => __gl.board[0].name));
   await page.keyboard.press('KeyR');
   assert.equal(await S(page, () => __gl.state.current.pinned), true, 'the pick survives a restart');
@@ -202,7 +238,7 @@ try {
   assert.equal(await bits('pointerdown', 40), 1, 'left pad');
   assert.equal(await bits('pointermove', 160), 2, 'slide to the right pad');
   assert.equal(await bits('pointerup', 160), 0);
-  assert.equal(await bits('pointerdown', 330), 4, 'drift pad');
+  assert.equal(await bits('pointerdown', 330), 4, 'brake pad');
   await bits('pointerup', 330);
   await phone.close();
 

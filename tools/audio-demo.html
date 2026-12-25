@@ -8,7 +8,7 @@
 <style>
   body { background:#07090d; color:#cfe; font:14px/1.5 system-ui,sans-serif; margin:16px; max-width:640px }
   button { background:#121a24; color:#cfe; border:1px solid #2b3d52; padding:8px 12px; margin:3px; border-radius:6px }
-  label { display:flex; gap:10px; align-items:center } label span { width:90px } input[type=range] { flex:1 }
+  label { display:flex; gap:10px; align-items:center } label span { width:90px } select { background:#121a24; color:#cfe } input[type=range] { flex:1 }
   output { width:52px; text-align:right; font-variant-numeric:tabular-nums }
 </style>
 </head>
@@ -21,9 +21,14 @@
 <div id="events"></div>
 <h4>continuous</h4>
 <label><input type="checkbox" id="active"> active (racing)</label>
-<label><input type="checkbox" id="drifting"> drifting</label>
-<label><input type="checkbox" id="shoulder"> shoulder surface</label>
+<label><input type="checkbox" id="braking"> braking</label>
+<label><input type="checkbox" id="drifting"> drifting (rear sliding)</label>
+<label><input type="checkbox" id="drs"> drs open</label>
+<label><input type="checkbox" id="lock"> front lock-up</label>
+<label><input type="checkbox" id="autorpm" checked> derive rpm/gear from speed (send undefined)</label>
+<label><span>surface</span><select id="surface"><option value="0">0 tarmac</option><option value="1">1 run-off</option><option value="2">2 kerb</option></select></label>
 <div id="sliders"></div>
+<p><button id="sweep">run scripted lap</button> <span id="phase"></span></p>
 <p id="status"></p>
 <script type="module">
 import { createAudio } from '../public/js/audio.js';
@@ -33,9 +38,10 @@ const $ = (id) => document.getElementById(id);
 
 const EVENTS = [
   ['count'], ['go'], ['cp'], ['cp', { ahead: true }], ['cp', { ahead: false }], ['finish'], ['pb'], ['busted'],
-  ['newTarget'], ['wreck'], ['scrape', { sp: 10 }], ['scrape', { sp: 40 }], ['boost', { tier: 1 }],
-  ['boost', { tier: 2 }], ['boost', { tier: 3 }], ['pad'], ['tier', { tier: 1 }], ['tier', { tier: 2 }],
-  ['tier', { tier: 3 }], ['offtrack'], ['ui'],
+  ['newTarget'], ['wreck'], ['scrape', { sp: 10 }], ['scrape', { sp: 40 }], ['offtrack'], ['ui'],
+  ['drs'], ['lock'], ['shift', { gear: 5, up: true }], ['shift', { gear: 4, up: false }],
+  // legacy names: must be silently ignored
+  ['boost', { tier: 3 }], ['tier', { tier: 1 }], ['pad'],
 ];
 for (const [name, data] of EVENTS) {
   const b = document.createElement('button');
@@ -45,12 +51,12 @@ for (const [name, data] of EVENTS) {
   $('events').append(b);
 }
 
-const SLIDERS = { speed: [0, 55, 0.5], slip: [-1, 1, 0.01], charge: [0, 1, 0.01], chargeTier: [0, 3, 1], boost: [0, 2, 0.05] };
+const SLIDERS = { speed: [0, 93, 0.5], rpm: [0, 1, 0.01], gear: [1, 8, 1], throttle: [0, 1, 0.05], slip: [-0.6, 0.6, 0.01] };
 for (const [name, [min, max, step]] of Object.entries(SLIDERS)) {
   const l = document.createElement('label');
   l.innerHTML = `<span>${name}</span><input type="range" id="${name}" min="${min}" max="${max}" step="${step}"><output></output>`;
   $('sliders').append(l);
-  $(name).value = 0;
+  $(name).value = name === 'throttle' ? 1 : 0;
 }
 
 const enable = () => audio.setEnabled($('sfx').checked, $('music').checked);
@@ -58,18 +64,57 @@ $('sfx').onchange = enable;
 $('music').onchange = enable;
 $('seed').onchange = () => audio.setSeed(Number($('seed').value));
 $('unlock').onclick = () => { enable(); audio.unlock(); };
-$('stop').onclick = () => { $('active').checked = false; audio.stopAll(); };
+let sweeping = false;
+$('stop').onclick = () => { sweeping = false; $('active').checked = false; audio.stopAll(); };
+
+// Simulated lap: [name, seconds, state(k in 0..1), events at phase start]
+const LAP = [
+  ['grid', 0.6, () => ({ speed: 0, throttle: 1 }), ['count']],
+  ['launch', 4.5, (k) => ({ speed: 80 * Math.sin(k * Math.PI / 2), throttle: 1 }), ['go']],
+  ['drs straight', 1.5, (k) => ({ speed: 80 + 13 * k, throttle: 1, drs: true }), ['drs']],
+  ['braking + lock', 1.6, (k) => ({ speed: 93 - 65 * k, throttle: 0, braking: true, lock: k > 0.5 && k < 0.8 }), []],
+  ['kerb', 1.0, () => ({ speed: 34, throttle: 1, surface: 2, slip: 0.12 }), []],
+  ['exit slide', 0.8, (k) => ({ speed: 34 + 10 * k, throttle: 1, slip: -0.3, drifting: true }), []],
+  ['run-off', 1.0, () => ({ speed: 38, throttle: 1, surface: 1, slip: 0.2 }), ['offtrack']],
+  ['wreck', 1.0, (k) => ({ speed: 30 * (1 - k), throttle: 0 }), ['wreck']],
+];
+window.runLap = async () => {
+  enable(); audio.unlock(); sweeping = true;
+  const results = [];
+  for (const [name, secs, state, evs] of LAP) {
+    if (!sweeping) break;
+    $('phase').textContent = name;
+    for (const e of evs) audio.event(e);
+    let peak = 0;
+    const t0 = performance.now();
+    let k = 0;
+    while (sweeping && k < 1) {
+      await new Promise(requestAnimationFrame);
+      k = Math.min(1, (performance.now() - t0) / (secs * 1000));
+      audio.update({ slip: 0, surface: 0, drs: false, lock: false, braking: false, drifting: false, active: true, ...state(k) });
+    }
+    peak = audio._debugPeak();
+    results.push({ name, peak: +peak.toFixed(3) });
+  }
+  sweeping = false;
+  $('phase').textContent = 'done';
+  audio.update({ active: false });
+  return results;
+};
+$('sweep').onclick = () => window.runLap();
 
 (function frame() {
-  const s = {};
-  for (const name of Object.keys(SLIDERS)) {
-    s[name] = Number($(name).value);
-    $(name).nextElementSibling.textContent = s[name];
+  if (!sweeping) {
+    const s = {};
+    for (const name of Object.keys(SLIDERS)) {
+      s[name] = Number($(name).value);
+      $(name).nextElementSibling.textContent = s[name];
+    }
+    if ($('autorpm').checked) { delete s.rpm; delete s.gear; }
+    for (const name of ['braking', 'drifting', 'drs', 'lock', 'active']) s[name] = $(name).checked;
+    s.surface = Number($('surface').value);
+    audio.update(s);
   }
-  s.drifting = $('drifting').checked;
-  s.surface = $('shoulder').checked ? 1 : 0;
-  s.active = $('active').checked;
-  audio.update(s);
   const d = audio._debugState();
   $('status').textContent = `context ${d.state} · music ${d.music ? 'step ' + d.step : 'off'} · peak ${audio._debugPeak().toFixed(3)}`;
   requestAnimationFrame(frame);

@@ -3,7 +3,7 @@
      Keys/hash: #day-N picks the day. Buttons switch modes. window.demo is driven by tools/render-demo.mjs. -->
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>render demo</title>
-<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}canvas{position:fixed;inset:0;width:100%;height:100%}
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}#c{position:fixed;inset:0;width:100%;height:100%}
 #b{position:fixed;left:8px;bottom:8px;display:flex;gap:4px;font:12px sans-serif}.shot #b{display:none}</style>
 <canvas id="c"></canvas>
 <div id="b"></div>
@@ -47,13 +47,11 @@ function step(n) {
     R.addDecal({ x: Math.round(e.x * 10), y: Math.round(e.y * 10), h: Math.round(e.h * 57.3), k: e.t[0] });
 }
 function draw(dtMs) {
-  const keep = car.chargeTier;
-  if (demo.forceTier && car.drifting) car.chargeTier = demo.forceTier;
-  const base = { mode, events, dtMs, nowMs: performance.now(), cameraMode, playerPath };
+  const p = innerHeight > innerWidth;
+  const base = { mode, events, dtMs, nowMs: performance.now(), cameraMode, playerPath, safe: demo.safe || (p ? { top: 118, bottom: 190, left: 12, right: 12 } : { top: 90, bottom: 60, left: 60, right: 60 }) };
   if (mode === 'attract') R.frame({ ...base, car: null, ghost: null, extras });
   else if (mode === 'overview') R.frame({ ...base, car: null, ghost: null, ghostLabel: '' });
   else R.frame({ ...base, car, ghost: demo.noGhost ? null : ghost, ghostLabel: label });
-  car.chargeTier = keep;
 }
 // synthetic worldwide memory: two bad corners plus a scatter everywhere
 function fakeCrashes(n = 600, seed = 7) {
@@ -72,7 +70,7 @@ function fakeCrashes(n = 600, seed = 7) {
   return out;
 }
 const demo = window.demo = {
-  R, track, bots, fakeCrashes, noGhost: false, forceTier: 0,
+  R, track, bots, fakeCrashes, noGhost: false, safe: null,
   get car() { return car; }, get ghost() { return ghost; }, get tick() { return tick; },
   set(o) {
     if ('mode' in o) mode = o.mode; if ('cameraMode' in o) cameraMode = o.cameraMode;
@@ -90,10 +88,13 @@ const demo = window.demo = {
     quiet = false;
     const end = hit < 0 ? 600 : hit;
     reset();
-    while (tick < end) { step(2); if (tick > end - 360) draw(1000 / 60); }
+    const g = [demo.warm ?? 40]; // only the last frames are drawn at 60 fps: the software rasteriser is slow
+    while (tick < end) { step(2); if (tick > end - g[0] * 2) draw(1000 / 60); }
     return hit;
   },
   advance(frames) { manual = true; for (let i = 0; i < frames; i++) { step(2); draw(1000 / 60); } },
+  redraw() { draw(0); },
+  // JS cost only: the GL calls that make a software rasteriser block are what we do not want to time
   bench(frames) {
     manual = true;
     const ts = [];
@@ -107,7 +108,7 @@ const KEY = { ArrowLeft: 1, ArrowRight: 2, a: 1, d: 2, ' ': 4 };
 addEventListener('keydown', (e) => { if (e.key === 'r') reset(); if (KEY[e.key]) { human = true; keys |= KEY[e.key]; } });
 addEventListener('keyup', (e) => { if (KEY[e.key]) keys &= ~KEY[e.key]; });
 for (const [n, f] of Object.entries({
-  race: () => demo.set({ mode: 'race' }), north: () => demo.set({ mode: 'race', cameraMode: cameraMode === 'north' ? 'chase' : 'north' }),
+  race: () => demo.set({ mode: 'race' }), chase: () => demo.set({ mode: 'race', cameraMode: 'chase' }), cockpit: () => demo.set({ mode: 'race', cameraMode: 'cockpit' }), top: () => demo.set({ mode: 'race', cameraMode: 'top' }),
   overview: () => demo.set({ mode: 'overview', paths: true }), attract: () => demo.set({ mode: 'attract' }),
   decals: () => R.setDecals(fakeCrashes(600)), low: () => R.setQuality('low'),
 })) { const b = document.createElement('button'); b.textContent = n; b.onclick = () => { manual = false; f(); }; document.getElementById('b').append(b); }

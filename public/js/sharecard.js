@@ -287,7 +287,7 @@ function speedRatios(pts) {
   return Array.from(sm, (v) => clamp((v - (hi - span)) / span, 0, 1));
 }
 
-function drawLightTrail(ctx, pts, hue, driftHue) {
+function drawLightTrail(ctx, pts, hue, brakeHue) {
   if (pts.length < 2) {
     if (pts.length === 1) {
       ctx.fillStyle = '#fff';
@@ -310,26 +310,26 @@ function drawLightTrail(ctx, pts, hue, driftHue) {
     lc.stroke();
   };
 
-  // body of the trail: colour and width follow speed; drifts switch to the second hue
+  // body of the trail: colour and width follow speed; braking zones switch to the second hue
   for (let i = 1; i < pts.length; i++) {
     const v = speed[i];
-    const drift = pts[i][2] & 1;
-    lc.strokeStyle = drift
-      ? hsl(driftHue, 100, 56 + v * 16)
+    const brake = pts[i][2] & 1;
+    lc.strokeStyle = brake
+      ? hsl(brakeHue, 100, 54 + v * 8)
       : hsl(hue + (1 - v) * 24, 92 + v * 8, 36 + v * v * 46);
-    lc.lineWidth = drift ? 8 : 5.5 + v * 2.5;
+    lc.lineWidth = brake ? 8.5 : 5.5 + v * 2.5;
     seg(i);
   }
-  // white-hot filament where fast or boosting (blends from the body colour, so no hard edges)
+  // white-hot filament where fast, icy where DRS is open; braking zones keep their colour (blends from the body colour, so no hard edges)
   for (let i = 1; i < pts.length; i++) {
     const v = speed[i];
-    const boost = pts[i][2] & 2;
-    const drift = pts[i][2] & 1;
-    const heat = boost ? 1 : clamp((v - 0.6) / 0.4, 0, 1);
+    if (pts[i][2] & 1) continue;
+    const drs = pts[i][2] & 2;
+    const heat = drs ? 1 : clamp((v - 0.6) / 0.4, 0, 1);
     if (heat <= 0.15) continue;
-    const base = drift ? 56 + v * 16 : 36 + v * v * 46;
-    lc.strokeStyle = boost ? '#ffffff' : hsl(drift ? driftHue : hue, 100, base + (97 - base) * heat);
-    lc.lineWidth = boost ? 4.4 : 2 + heat * 1.2;
+    const base = 36 + v * v * 46;
+    lc.strokeStyle = drs ? '#d4f7ff' : hsl(hue, 100, base + (97 - base) * heat);
+    lc.lineWidth = drs ? 4.8 : 2 + heat * 1.2;
     seg(i);
   }
 
@@ -574,7 +574,7 @@ function sectors(ctx, analysis, ghostAnalysis, timeMs) {
   ctx.restore();
 }
 
-function footer(ctx, { name, country }, hasGhost, hue, driftHue, hasDrift) {
+function footer(ctx, { name, country }, hasGhost, hue, brakeHue, hasBrake) {
   ctx.save();
   ctx.fillStyle = 'rgba(214,222,240,0.14)';
   ctx.fillRect(M, 1422, W - 2 * M, 2);
@@ -599,7 +599,7 @@ function footer(ctx, { name, country }, hasGhost, hue, driftHue, hasDrift) {
   // legend, right-aligned
   const items = [];
   items.push({ label: 'LINE', color: hsl(hue, 100, 66), w: 6 });
-  if (hasDrift) items.push({ label: 'DRIFT', color: hsl(driftHue, 100, 62), w: 8 });
+  if (hasBrake) items.push({ label: 'BRAKE', color: hsl(brakeHue, 100, 58), w: 8 });
   if (hasGhost) items.push({ label: 'GHOST', color: 'rgba(210,228,255,0.6)', w: 2 });
   ctx.font = font(28, 600);
   let x = W - M;
@@ -624,7 +624,9 @@ export function renderShareCard({ track, analysis, ghostAnalysis = null, dayNum,
   const canvas = makeCanvas(W, H);
   const ctx = canvas.getContext('2d');
   const hue = Number.isFinite(track.hue) ? track.hue : 190;
-  const driftHue = hue + 150;
+  // red, unless the day's own accent is too close to it
+  const fromRed = Math.abs((((hue - 12) % 360) + 540) % 360 - 180);
+  const brakeHue = fromRed < 34 ? 48 : 10;
   const view = fitTrack(track);
 
   background(ctx, hue, (track.seed || dayNum) >>> 0);
@@ -635,13 +637,13 @@ export function renderShareCard({ track, analysis, ghostAnalysis = null, dayNum,
   const ghostPts = pathPoints(ghostAnalysis, view.to);
   const pts = pathPoints(analysis, view.to);
   drawGhostLine(ctx, ghostPts);
-  drawLightTrail(ctx, pts, hue, driftHue);
+  drawLightTrail(ctx, pts, hue, brakeHue);
 
   header(ctx, track, dayNum, hue);
   heroTime(ctx, timeMs, hue);
   chips(ctx, { percentile, rank, total, busted }, hue);
   sectors(ctx, analysis, ghostAnalysis, timeMs);
-  footer(ctx, { name, country }, ghostPts.length > 1, hue, driftHue, pts.filter((p) => p[2] & 1).length > 12);
+  footer(ctx, { name, country }, ghostPts.length > 1, hue, brakeHue, pts.filter((p) => p[2] & 1).length > 12);
   return canvas;
 }
 

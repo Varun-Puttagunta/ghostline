@@ -1,12 +1,11 @@
 // GHOSTLINE — boot and game flow: ties the day, the board, the race loop and the screens together.
 import { dayNumber, dayKey, msUntilNextDay } from '../shared/day.js';
-import { generateTrack, TRACK_VERSION } from '../shared/track.js';
+import { generateTrack, locate, TRACK_VERSION } from '../shared/track.js';
 import { generateBots } from '../shared/bot.js';
 import { decodeReplay, encodeReplay, analyzeReplay } from '../shared/replay.js';
 import { SIM_VERSION } from '../shared/sim.js';
 import { buildBoard, targetFor, rankOfTime, percentileLabel, sanitizeName } from '../shared/board.js';
 import { createNet } from './net.js';
-import { createRenderer } from './render.js';
 import { createAudio } from './audio.js';
 import { createInput } from './input.js';
 import { createGame } from './game.js';
@@ -45,15 +44,29 @@ const S = {
   firstAttempt: true,
   welcome: isNew,
   dayOver: false,
-  boosted: store.load('boosted', false),
+  tips: store.load('tips', {}), // coaching already given: { lap, grass, drs }
+  brakeTipAt: -1,
 };
 
-const canvas = $('view');
-const renderer = createRenderer(canvas);
+/* The 3D renderer is by far the biggest download, so it arrives after the first paint. Until then, and on
+   devices where it cannot start at all, calls to it do nothing and the game runs on regardless. */
+let view3d = null;
+let frameFailed = false;
+const renderer = {
+  get impl() { return view3d; },
+  get ghostColor() { return view3d?.ghostColor; },
+  frame(f) {
+    try { view3d?.frame(f); } catch (err) { if (!frameFailed) { frameFailed = true; console.error('render frame', err); } }
+  },
+};
+for (const m of ['resize', 'setTrack', 'setDecals', 'addDecal', 'setGhostPath', 'resetRun']) renderer[m] = (...a) => view3d?.[m]?.(...a);
+const rendererReady = import('./render.js')
+  .then((m) => { view3d = m.createRenderer($('view')); if (view3d.backend === '2d') toast('3D graphics unavailable on this device. Using the flat view.', 6000); })
+  .catch((err) => { console.warn('renderer off', err); toast('3D graphics unavailable on this device', 6000); });
 const hud = createHud();
 const input = createInput({
   layer: $('touch'),
-  pads: { left: document.querySelector('.pad-l'), right: document.querySelector('.pad-r'), drift: document.querySelector('.pad-d') },
+  pads: { left: document.querySelector('.pad-l'), right: document.querySelector('.pad-r'), brake: document.querySelector('.pad-b') },
   isDriving: () => S.screen === 'race' && !S.sheet && !game.paused,
   onAction,
 });
@@ -139,12 +152,25 @@ const drawnCrashes = new Set();
 const crashKey = (c) => `${c.x},${c.y},${c.k}`;
 let myCrashes = [];
 
+/** Marks far from the tarmac belong to an older version of the day's circuit (or to nobody). */
+const onCircuit = new Map();
+function belongs(c) {
+  const k = crashKey(c);
+  let ok = onCircuit.get(k);
+  if (ok === undefined) {
+    const t = S.track, at = locate(t, c.x / 10, c.y / 10);
+    ok = Math.abs(at.lateral) <= t.hw[at.idx] + t.shoulder + 4 && Math.abs(at.dist) <= t.hw[at.idx] + t.shoulder + 4;
+    onCircuit.set(k, ok);
+  }
+  return ok;
+}
+
 function allCrashes() {
   const seen = new Set();
   const out = [];
   for (const c of [...S.net.crashes, ...S.day.crashes]) {
     const k = crashKey(c);
-    if (!seen.has(k)) { seen.add(k); out.push(c); }
+    if (!seen.has(k)) { seen.add(k); if (belongs(c)) out.push(c); }
   }
   return out;
 }
@@ -186,13 +212,15 @@ function setScreen(name) {
   updateSafe();
 }
 
+const trackLine = () => `${S.track.name} · ${(S.track.length / 1000).toFixed(2)} km`;
+
 function refreshTitle() {
   if (!S.ready) return;
   const best = bestMs();
   const target = nextTarget();
   const { rank, total } = best == null ? { rank: null, total: board().length } : rankOfTime(board(), best, S.net.myId);
   renderTitle({
-    dayNum: S.dayNum, trackName: S.track.name, best, rank, total, target, holding: best != null && !target,
+    dayNum: S.dayNum, trackName: trackLine(), best, rank, total, target, holding: best != null && !target,
     board: board(), myId: S.net.myId, net: S.net,
   });
   $('t-status').hidden = S.welcome;
@@ -220,8 +248,12 @@ function updateSafe() {
     s.top = $('mapbar').getBoundingClientRect().height - 14;
   } else if (S.screen === 'race') {
     s.top = $('hud').querySelector('.hud-top').getBoundingClientRect().bottom + 24;
-    if (input.touch && h > w) s.bottom = document.querySelector('.pad-d').offsetHeight + 46;
-    else if (input.touch) { s.left = 60; s.right = 60; } else s.bottom = 60;
+    const dash = $('dash').getBoundingClientRect();
+    if (dash.left < w / 2) s.bottom = h - dash.top + 10; // centred under the car
+    else {
+      s.bottom = 24;
+      if (input.touch) { s.left = 60; s.right = 60; if (settings.touch === 'sides') s.bottom += document.querySelector('.pad-b').offsetHeight; }
+    }
   } else if (S.screen === 'finish') {
     const r = $('finish').getBoundingClientRect();
     if (r.width < w * 0.9) s.right = r.width + 12;
@@ -261,28 +293,47 @@ function startRace() {
   setScreen('race');
   game.start({ target: S.current, first: S.firstAttempt });
   S.firstAttempt = false;
-  if (!S.boosted) {
-    if (S.day.attempts <= 2) hud.tip(input.touch ? '◀ ▶ steer. Hold DRIFT in the tight corners.' : 'Arrow keys steer. Hold SPACE in the tight corners.', 4500);
-    else hud.tip('Hold DRIFT while you steer, then let go for a boost.', 4500);
-  } else hud.tip('');
+  S.brakeTipAt = S.tips.lap ? -1 : brakeTipPoint(S.track);
+  hud.tip('');
+}
+
+/** Metres into the lap at which to warn a newcomer about the first corner that is not flat out. */
+function brakeTipPoint(track) {
+  for (let i = 60; i < track.n; i++) if (Math.abs(track.curv[i]) > 1 / 95) return Math.max(5, i * track.step - 260);
+  return -1;
+}
+/** Things worth saying once, at the moment they first matter. */
+let tipUntil = 0;
+function tipOnce(key, s, ms) {
+  // braking matters most: nothing may talk over that tip, and the rest can wait for their next chance
+  if (S.tips[key] || S.brakeTipAt >= 0 || performance.now() < tipUntil) return;
+  tipUntil = performance.now() + ms;
+  S.tips[key] = true;
+  store.save('tips', S.tips);
+  hud.tip(s, ms);
 }
 
 const hooks = {
-  onCount(s) { hud.count(s, s.length > 1 ? 'pop small' : 'pop'); },
-  onGo() { hud.count('GO', 'go'); },
-  onHud(car, ms, delta, ghost) { hud.update(car, ms, delta, ghost, S.track.length, performance.now()); },
+  // in the 3D chase and cockpit views the gantry over the grid carries the start lights itself
+  onCount(n) { if (view3d?.backend !== 'webgl' || settings.camera === 'top') hud.lights(n); },
+  onGo() { hud.lights(0); hud.count('GO', 'go'); },
+  onHud(car, ms, delta, ghost) {
+    hud.update(car, ms, delta, ghost, S.track.length, performance.now());
+    if (S.brakeTipAt >= 0 && car.progress >= S.brakeTipAt) {
+      S.brakeTipAt = -1;
+      tipUntil = performance.now() + 4500;
+      hud.tip(`Brake before the slow corners — hold BRAKE${input.touch ? '' : ' (↓)'}`, 4500);
+    }
+  },
   onEvent(ev) {
     if (ev.t === 'wreck' || ev.t === 'scrape') rememberCrash(ev);
     if (ev.t === 'wreck') vibrate([30, 40, 60]);
-    else if (ev.t === 'tier') vibrate(8 + ev.tier * 5);
+    else if (ev.t === 'lock') vibrate(12);
     else if (ev.t === 'cp') {
       const ref = S.current?.analysis.splits[ev.i];
       hud.split(ev.i + 1, ref === undefined ? null : ev.ms - ref);
-    } else if (ev.t === 'boost' && !S.boosted) {
-      S.boosted = true;
-      store.save('boosted', true);
-      hud.tip('Boost! Hold the drift longer for a bigger one.', 2600);
-    }
+    } else if (ev.t === 'offtrack') tipOnce('grass', 'Kerbs are fair game. Grass is slow.', 3000);
+    else if (ev.t === 'drs') tipOnce('drs', 'DRS open — free speed on this straight', 3000);
   },
   onWreck() { hud.count(''); },
   onWreckDone() { if (S.dayOver) goTitle(); else startRace(); },
@@ -324,6 +375,7 @@ function finishLap(inputs, liveMs) {
   };
   flushAttempt();
 
+  if (!S.tips.lap) { S.tips.lap = true; store.save('tips', S.tips); }
   audio.event('finish');
   if (busted) audio.event('busted', { count: passed });
   if (isPB) audio.event('pb');
@@ -467,6 +519,7 @@ function changeProfile(patch) {
   boardMemo = null;
   return profile.name;
 }
+const CAMERAS = { chase: 'Chase', cockpit: 'Cockpit', top: 'Top' };
 function changeSettings(patch) {
   Object.assign(settings, patch);
   store.save('settings', settings);
@@ -503,6 +556,13 @@ function onAction(name, e) {
     const off = settings.sfx || settings.music;
     changeSettings({ sfx: !off, music: !off });
     toast(off ? 'Sound off' : 'Sound on', 1200);
+    return;
+  }
+  if (name === 'camera') {
+    if (S.screen !== 'race' || S.sheet || game.paused) return;
+    const all = Object.keys(CAMERAS);
+    changeSettings({ camera: all[(all.indexOf(settings.camera) + 1) % all.length] });
+    toast(`${CAMERAS[settings.camera]} camera`, 1000);
     return;
   }
   if (game.paused) { if (name !== 'layout') resume(); return; }
@@ -570,7 +630,7 @@ let resizeQueued = false;
 addEventListener('resize', () => {
   if (resizeQueued) return;
   resizeQueued = true;
-  requestAnimationFrame(() => { resizeQueued = false; renderer.resize(); updateSafe(); });
+  requestAnimationFrame(() => { resizeQueued = false; renderer.resize(); updateSafe(); game.redraw(); });
 });
 
 /* ---------- the day ---------- */
@@ -597,7 +657,9 @@ function botsFor(track) {
 
 const breathe = () => new Promise((r) => { requestAnimationFrame(() => setTimeout(r, 0)); setTimeout(r, 120); });
 
+let loadRun = 0;
 async function loadDay(num) {
+  const run = ++loadRun; // a newer load (midnight, #day- change) replaces this one at its next pause
   try { game.stop(); } catch { /* not started */ }
   clearTimers();
   { const r = $('resume'); if (r) r.hidden = true; }
@@ -609,23 +671,26 @@ async function loadDay(num) {
   $('t-day').textContent = `DAILY LAP #${num}`;
   $('t-track').textContent = '';
   await breathe();
+  if (run !== loadRun) return;
 
   const track = generateTrack(num);
   const root = document.documentElement.style;
   root.setProperty('--accent', `hsl(${track.hue} 90% 62%)`);
   root.setProperty('--accent-dim', `hsl(${track.hue} 60% 30%)`);
-  $('t-track').textContent = track.name;
+  $('t-track').textContent = `${track.name} · ${(track.length / 1000).toFixed(2)} km`;
   await breathe();
+  if (run !== loadRun) return;
 
   S.net.dispose?.();
   S.dayNum = num;
   S.key = dayKey(num);
   S.track = track;
   S.bots = botsFor(track);
-  S.day = store.loadDay(S.key);
+  S.day = store.loadDay(S.key, TRACK_VERSION);
   S.bestAnalysis = null;
   S.pin = S.current = S.result = null;
   verdicts.clear();
+  onCircuit.clear();
   drawnCrashes.clear();
   boardMemo = null;
   myCrashes = [];
@@ -634,12 +699,14 @@ async function loadDay(num) {
     if (!S.bestAnalysis) S.day.best = null; // recorded on an older simulation
   }
   try { S.net = createNet({ dayKey: S.key, profile: { ...profile }, simVersion: SIM_VERSION }); } catch (err) { console.warn('net off', err); S.net = nullNet(profile.id); }
-  audio.setSeed(track.seed);
+  audio.setSeed?.(track.seed);
+  if (!view3d) race.firstElementChild.textContent = 'Warming up the engines…';
+  await rendererReady;
+  if (run !== loadRun) return;
   game.setTrack(track, S.bots.slice(0, 3).map((b) => decodeReplay(b.replay)));
   renderer.setDecals([]);
   // the HUD speaks the renderer's colours: the ghost turns mint on days whose accent is close to violet
   if (renderer.ghostColor) root.setProperty('--ghost', renderer.ghostColor);
-  renderer.tierColors?.slice(1, 4).forEach((c, i) => root.setProperty(`--t${i + 1}`, c));
   adoptOwnEntry();
   syncDecals();
   S.net.onChange(netChanged);
@@ -650,6 +717,7 @@ async function loadDay(num) {
   refreshTitle();
   game.startAttract();
   performance.mark?.('gl-ready');
+  setTimeout(() => { try { view3d?.prebake?.(); } catch { /* shaders compile when first seen */ } }, 400);
   if (S.wantRace) { S.wantRace = false; startRace(); }
   if (!shareModule) setTimeout(loadShare, 1200);
 }

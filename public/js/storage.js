@@ -53,18 +53,21 @@ export function loadSettings() {
   if (s && typeof s === 'object') {
     out.sfx = s.sfx !== false;
     out.music = s.music !== false;
-    if (s.camera === 'north') out.camera = 'north';
+    if (s.camera === 'cockpit') out.camera = 'cockpit';
+    if (s.camera === 'top' || s.camera === 'north') out.camera = 'top'; // 'north' is the old name
     if (s.touch === 'mirror' || s.touch === 'sides') out.touch = s.touch;
   }
   return out;
 }
 
-/** Per-day state: { best:{timeMs, replay}|null, attempts, busted, crashes:[Crash] } */
-export function loadDay(key) {
+/** Per-day state for one version of the track generator: { tv, best:{timeMs, replay}|null, attempts, busted, crashes:[Crash] } */
+export function loadDay(key, trackVersion) {
   pruneDays(key);
-  const d = load(`day:${key}`, null) || {};
+  let d = load(`day:${key}`, null) || {};
+  if (d.tv !== trackVersion) d = {}; // set on a circuit that no longer exists
   const b = d.best;
   return {
+    tv: trackVersion,
     best: b && Number.isInteger(b.timeMs) && typeof b.replay === 'string' ? { timeMs: b.timeMs, replay: b.replay } : null,
     attempts: Number.isInteger(d.attempts) ? d.attempts : 0,
     busted: Number.isInteger(d.busted) ? d.busted : 0,
