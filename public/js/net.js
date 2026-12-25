@@ -468,7 +468,7 @@ export function createNet({ dayKey, profile, simVersion }) {
       if (polling || disposed) return;
       polling = true;
       try {
-        const res = await request(`./api/board?day=${encodeURIComponent(dayKey)}`);
+        const res = await request(`./api/board?day=${encodeURIComponent(dayKey)}&me=${encodeURIComponent(me.id)}`);
         if (res.status === 200 && res.json && !disposed) {
           lastPoll = Date.now();
           remoteEntries = (Array.isArray(res.json.entries) ? res.json.entries : [])

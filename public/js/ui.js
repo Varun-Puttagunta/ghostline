@@ -366,13 +366,13 @@ export function settingsView({ profile, settings, touch, onProfile, onSettings }
       el('h3', {}, 'How to play'),
       el('p', {}, 'The throttle is automatic. You steer and drift.'),
       el('p', {}, 'Hold DRIFT and steer to slide through tight corners. Hold it longer for a bigger boost when you let go.'),
-      el('p', {}, 'Hold DRIFT without steering to brake. Hit a wall hard and the lap is over.'),
+      el('p', {}, 'Hold DRIFT without steering to brake. Clipping a wall costs speed and any boost you had. Hit one head-on at speed and the lap is over.'),
       el('div', { class: 'tiers' }, ...[1, 2, 3].map((t) => el('span', { style: `background:var(--t${t})` }, ['Short', 'Long', 'Full'][t - 1] + ' boost')))));
 }
 
 /** @param {{render:()=>HTMLCanvasElement, text:string, url:string, dayNum:number}} o */
 export function shareView({ render, text: message, url, dayNum }) {
-  const full = `${message}\n${url}`;
+  const full = url ? `${message}\n${url}` : message;
   const box = el('div', { class: 'busy' }, 'Drawing your lap…');
   const area = el('textarea', { readonly: true, 'aria-label': 'Share text' });
   area.value = full;

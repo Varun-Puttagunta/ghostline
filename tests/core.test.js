@@ -193,20 +193,130 @@ test('LEFT turns to the driver\'s left with y drawn downward; launch is brisk', 
   assert.ok(car.lateral > lat && car.steer > 0 && dm.wrapAngle(car.heading - h) < 0);
 });
 
-test('a simple human-like driver who never drifts can finish', () => {
-  let done = 0;
-  for (const d of DAYS) {
-    const t = trackOf(d), car = createCar(t);
-    let inp = 0;
-    while (!car.finished && !car.wrecked && car.tick < 120 * 50) {
-      if (car.tick % 8 === 0) {
-        const j = (car.idx + Math.round(12 + car.speed * 0.25)) % t.n;
-        const e = dm.wrapAngle(car.heading - Math.atan2(t.cy[j] - car.y, t.cx[j] - car.x));
-        inp = e > 0.06 ? IN_LEFT : e < -0.06 ? IN_RIGHT : 0;
-      }
-      stepCar(t, car, inp);
+// Human stand-in: steers at a point on the centreline (or `aim(track, idx)` metres left of it),
+// decides every `period` ticks and has each decision take effect `delay` ticks later.
+function proxyLap(t, { period = 12, delay = 0, look, k, noise = 0, aim = () => 0, seed = 1 }) {
+  const car = createCar(t), queue = [], rng = makeRng(seed);
+  let inp = 0;
+  while (!car.finished && !car.wrecked && car.tick < 120 * 85) {
+    if (car.tick % period === 0) {
+      const j = (car.idx + Math.round(look + car.speed * k)) % t.n, off = aim(t, j);
+      const e = dm.wrapAngle(car.heading - Math.atan2(t.cy[j] + t.ny[j] * off - car.y, t.cx[j] + t.nx[j] * off - car.x));
+      let out = e > 0.06 ? IN_LEFT : e < -0.06 ? IN_RIGHT : 0;
+      if (rng.chance(noise)) out = [0, IN_LEFT, IN_RIGHT][rng.int(3)];
+      queue.push([car.tick + delay, out]);
     }
-    if (car.finished) done++;
+    while (queue.length && queue[0][0] <= car.tick) inp = queue.shift()[1];
+    stepCar(t, car, inp);
   }
-  assert.ok(done >= 34, `${done}/40`);
+  return car;
+}
+const finishers = (opt) => DAYS.map((d) => proxyLap(trackOf(d), { ...opt, seed: d })).filter((c) => c.finished);
+const median = (a) => a.slice().sort((x, y) => x - y)[a.length >> 1];
+
+test('human-like drivers who never drift can finish, slow reactions and slips included', () => {
+  const cases = [
+    [38, { period: 8, look: 12, k: 0.25 }],
+    [36, { delay: 18, look: 14, k: 0.45 }],
+    [36, { delay: 18, look: 20, k: 0.6 }],
+    [36, { delay: 18, look: 20, k: 0.6, noise: 0.05 }],
+    [32, { delay: 24, look: 20, k: 0.7 }],
+    [28, { delay: 30, look: 20, k: 0.7 }],
+    [22, { delay: 18, look: 6, k: 0.2, noise: 0.05 }], // turns in far too late
+  ];
+  for (const [min, opt] of cases) {
+    const done = finishers(opt);
+    assert.ok(done.length >= min, `${JSON.stringify(opt)}: ${done.length}/40`);
+    if (opt.delay === 18 && opt.look > 6) {
+      const m = median(done.map((c) => c.finishMs));
+      assert.ok(m > 36000 && m < 50000, `${JSON.stringify(opt)}: median ${m}`);
+    }
+  }
+});
+
+// A car dropped at sample i, `lat` metres left of centre, nose `rel` rad left of the lap direction.
+function place(t, i, lat, rel, v = 0) {
+  const c = createCar(t), h = dm.wrapAngle(Math.atan2(t.ty[i], t.tx[i]) - rel);
+  return Object.assign(c, { idx: i, x: t.cx[i] + t.nx[i] * lat, y: t.cy[i] + t.ny[i] * lat, heading: h,
+    vx: Math.cos(h) * v, vy: Math.sin(h) * v, speed: v, s: i * t.step, progress: i * t.step, cp: 2, lateral: lat });
+}
+
+test('anti-stall: a car nosed into a wall gets going whatever steering is held', () => {
+  for (const d of [1, 2, 3, 4]) {
+    const t = trackOf(d);
+    for (let i = 0; i < t.n; i += 53) for (const side of [1, -1]) for (const rel of [0.6, 1.2, 1.57, 2, 2.6, 3.1]) {
+      for (const inp of [0, IN_LEFT, IN_RIGHT, IN_LEFT | IN_DRIFT, IN_RIGHT | IN_DRIFT]) {
+        const c = place(t, i, side * (t.hw[i] + t.shoulder - 0.9), side * rel);
+        let k = 0;
+        while (k < 180 && !(c.speed > 8 && c.vx * t.tx[c.idx] + c.vy * t.ty[c.idx] > 0)) { stepCar(t, c, inp); k++; }
+        assert.ok(k < 180, `day ${d} idx ${i} side ${side} rel ${rel} input ${inp}: still stuck`);
+      }
+    }
+  }
+});
+
+test('anti-stall: missing a hairpin and then holding one key', () => {
+  let tried = 0;
+  for (const d of DAYS) {
+    const t = trackOf(d);
+    let h = 60;
+    while (h < t.n - 60 && Math.abs(t.curv[h]) < 1 / 22) h++;
+    if (h >= t.n - 60) continue;
+    for (const inp of [0, IN_LEFT, IN_RIGHT]) {
+      const c = place(t, h - 12, 0, 0, 30);
+      const hit = () => c.events.some((e) => e.t === 'scrape' || e.t === 'wreck');
+      for (let k = 0; k < 360 && !hit(); k++) stepCar(t, c, 0);
+      if (!hit() || c.wrecked) continue;
+      tried++;
+      let slow = 0, longest = 0;
+      for (let k = 0; k < 480 && !c.wrecked; k++) {
+        stepCar(t, c, inp);
+        slow = c.speed < 7 ? slow + 1 : 0;
+        longest = Math.max(longest, slow);
+      }
+      assert.ok(longest < 180, `day ${d} input ${inp}: crawled for ${longest} ticks`);
+    }
+  }
+  assert.ok(tried > 60, `${tried}`);
+});
+
+test('walls: square hits wreck, the rest cost speed, charge and boost', () => {
+  const t = trackOf(1);
+  const hit = (v, rel) => { // from mid straight, straight at the left wall
+    const c = place(t, 5, 3, rel, v);
+    Object.assign(c, { boost: 0.05, charge: 0 });
+    for (let k = 0; k < 240 && !c.events.length; k++) stepCar(t, c, 0);
+    while (!c.wrecked && !c.events.some((e) => e.t === 'scrape')) stepCar(t, c, 0);
+    return c;
+  };
+  assert.ok(hit(44, 1.3).wrecked && hit(40, 1.57).wrecked);
+  let last = 99;
+  for (const rel of [0.15, 0.3, 0.5, 0.65]) {
+    const c = hit(44, rel), before = c.events.find((e) => e.t === 'scrape').sp;
+    assert.ok(!c.wrecked && c.boost === 0 && c.charge === 0 && !c.drifting, `rel ${rel}`);
+    assert.ok(before - c.speed > 40 * dm.dsin(rel) * 0.6, `rel ${rel}: ${before} → ${c.speed}`);
+    assert.ok(c.speed < last); last = c.speed; // the squarer the hit, the slower the exit
+  }
+});
+
+test('no wall-riding: leaning on the outer wall through bends is far slower', () => {
+  const lean = (share) => (t, j) => {
+    let c = 0;
+    for (let q = -10; q <= 10; q++) c += t.curv[(j + q + t.n) % t.n] / 21;
+    return Math.abs(c) < 1 / 70 ? 0 : (c > 0 ? -1 : 1) * share * (t.hw[j] + t.shoulder);
+  };
+  for (const d of DAYS.slice(0, 20)) {
+    const t = trackOf(d), opt = { period: 4, look: 12, k: 0.25 };
+    const line = proxyLap(t, opt);
+    assert.ok(line.finished);
+    for (const share of [1, 1.3]) {
+      const wall = proxyLap(t, { ...opt, aim: lean(share) });
+      assert.ok(!wall.finished || wall.finishMs > line.finishMs * 1.1, `day ${d}: ${wall.finishMs} vs ${line.finishMs}`);
+    }
+    const par = createCar(t); // and the day's best lap has no use for them either
+    let scrapes = 0;
+    for (const i of decodeReplay(botsOf(d)[0].replay)) stepCar(t, par, i);
+    for (const e of par.events) if (e.t === 'scrape') scrapes++;
+    assert.ok(scrapes <= 1, `day ${d}: best lap touches walls ${scrapes} times`);
+  }
 });

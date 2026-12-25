@@ -6,7 +6,7 @@
 import { dsin, dcos, datan2, clamp, wrapAngle } from './dmath.js';
 import { locateInto } from './track.js';
 
-export const SIM_VERSION = 1;
+export const SIM_VERSION = 2;
 export const TICK_HZ = 120;
 export const DT = 1 / 120;
 export const IN_LEFT = 1, IN_RIGHT = 2, IN_DRIFT = 4;
@@ -23,14 +23,18 @@ export const TUNE = {
   driftA: 80, driftSat: 0.55,           // path-turning accel, slip angle at which it saturates
   driftAngle: 0.74, driftNeutral: 0.2,  // slip aimed for at full steer / no steer
   driftKp: 7, driftBleed: 0.5,
-  driftMinSpeed: 13,
-  settleBrake: 15,                      // DRIFT held without steering
+  driftMinSpeed: 16, driftFloor: 28,     // below driftFloor m/s the pivot stops getting quicker (no donuts)
+  settleBrake: 20,                      // DRIFT held without steering
   tierTime: [0.5, 1.1, 1.9],
   tierBoost: [0, 0.4, 0.8, 1.3],        // seconds of boost
   tierKick: [0, 1.5, 2.5, 3.5],         // instant m/s
   padBoost: 0.75, padKick: 2,
-  wreckSpeed: 16.5,                       // wall-normal m/s
-  wallFriction: 9, bodyRadius: 0.9,
+  // Walls punish, they rarely kill: only a fast, nearly square hit ends the run. Anything else
+  // bounces, costs speed in proportion to the impact and leaves the engine choking for a moment.
+  wreckSpeed: 29, wreckAngle: 0.7,      // wall-normal m/s AND normal share of |v| needed to wreck
+  wallBounce: 0.25, wallLoss: 0.9,      // restitution; |v| lost per m/s of normal speed
+  wallFriction: 20, bodyRadius: 0.9,    // m/s² while touching
+  dazePer: 0.05, dazeMax: 0.9, dazeAccel: 0.3, // seconds per normal m/s; share of throttle left
 };
 const T = TUNE;
 const T3 = T.tierTime[2];
@@ -58,6 +62,7 @@ export function createCar(track) {
     s,                 // signed distance from the start line, un-wrapped (never clamped)
     driftDir: 0,       // +1 drifting left, -1 right
     driftIdle: 0,      // seconds spent holding DRIFT with almost no slip
+    daze: 0,           // seconds of reduced throttle left after a wall hit
     lastScrape: -999,
     padOn: -1,
   };
@@ -89,14 +94,14 @@ export function stepCar(track, car, input) {
     if (v < 0.5) yaw *= 1 - 6 * DT;
     scaleTo(car, v);
   } else {
-    updateDrift(car, held, steer, v, beta);
+    updateDrift(car, held, want, steer, v, beta);
 
     // --- yaw and path turning
     let path; // rad/s the velocity vector turns toward the nose
     const vSafe = Math.max(v, 4);
     if (car.drifting) {
       const f = clamp(beta / T.driftSat, -1, 1);
-      path = f * T.driftA / Math.max(v, 16);
+      path = f * T.driftA / Math.max(v, T.driftFloor);
       const aim = steer * T.driftAngle + car.driftDir * T.driftNeutral * (1 - Math.abs(steer));
       const yawWant = clamp(path + T.driftKp * (aim - beta), -5.5, 5.5);
       yaw += (yawWant - yaw) * 16 * DT;
@@ -106,7 +111,7 @@ export function stepCar(track, car, input) {
       // leaving a slide the nose also swings back toward the direction of travel, so the exit
       // line is roughly half way between the two instead of wherever the nose happened to point
       const slide = beta > 0.12 ? beta - 0.12 : beta < -0.12 ? beta + 0.12 : 0;
-      const yawWant = steer * v / gripRadius(v) - T.selfAlign * slide;
+      const yawWant = steer * v / gripRadius(v) - T.selfAlign * Math.min(1, v / 10) * slide;
       yaw += (yawWant - yaw) * 15 * DT;
     }
     // rotate velocity (left turn = decreasing angle)
@@ -120,6 +125,7 @@ export function stepCar(track, car, input) {
     if (car.boost > 0) { top = T.boostTop; acc = T.boostAccel; }
     if (off) { top = car.boost > 0 ? T.shoulderTop + 6 : T.shoulderTop; acc = T.accel; }
     if (car.finished) { top = 18; acc = 9; }
+    if (car.daze > 0) { acc *= T.dazeAccel; car.daze -= DT; }
     let a = acc * (1 - (v * v) / (top * top));
     if (off) a = Math.max(a, -T.shoulderMaxDecel);
     else a = Math.max(a, -14);
@@ -131,7 +137,7 @@ export function stepCar(track, car, input) {
     } else {
       const q = v / T.topSpeed;
       loss += T.steerScrub * v * steer * steer * q * q;
-      if (held && live) {
+      if (held && live && want === 0) {
         loss += T.settleBrake * clamp(v / 20, 0, 1);
         if (a > 0) a *= 0.35;
       }
@@ -186,9 +192,10 @@ function scaleTo(car, v) {
   car.vx *= k; car.vy *= k;
 }
 
-function updateDrift(car, held, steer, v, beta) {
+function updateDrift(car, held, want, steer, v, beta) {
   if (!car.drifting) {
-    if (held && Math.abs(steer) > 0.3 && v > T.driftMinSpeed) {
+    // a key must be down: DRIFT pressed just after letting go of the wheel means brake
+    if (held && want * steer > 0.3 && v > T.driftMinSpeed) {
       car.drifting = true;
       car.driftDir = steer > 0 ? 1 : -1;
       car.driftIdle = 0;
@@ -208,10 +215,7 @@ function updateDrift(car, held, steer, v, beta) {
 
   if (!held || v < T.driftMinSpeed * 0.7 || car.driftIdle > 0.25) {
     const tier = car.chargeTier;
-    car.drifting = false;
-    car.driftDir = 0;
-    car.charge = 0;
-    car.chargeTier = 0;
+    endDrift(car);
     if (!held && tier > 0) {
       car.boost = Math.max(car.boost, T.tierBoost[tier]);
       kick(car, T.tierKick[tier]);
@@ -226,6 +230,10 @@ function updateDrift(car, held, steer, v, beta) {
     if (tier > car.chargeTier) car.events.push({ t: 'tier', tier });
     car.chargeTier = tier;
   }
+}
+
+function endDrift(car) {
+  car.drifting = false; car.driftDir = 0; car.charge = 0; car.chargeTier = 0;
 }
 
 function tierOf(t) {
@@ -252,10 +260,10 @@ function collideWall(track, car, live) {
   if (vn <= 0) return;
   const sp = Math.sqrt(car.vx * car.vx + car.vy * car.vy);
 
-  if (live && vn > T.wreckSpeed) {
+  if (live && vn > T.wreckSpeed && vn > sp * T.wreckAngle) {
     car.wrecked = true;
     car.wreckTick = car.tick;
-    car.drifting = false; car.driftDir = 0; car.charge = 0; car.chargeTier = 0; car.boost = 0;
+    endDrift(car); car.boost = 0;
     car.events.push({ t: 'wreck', x: car.x, y: car.y, h: car.heading, sp });
     car.vx = (car.vx - ox * vn * 1.35) * 0.6;
     car.vy = (car.vy - oy * vn * 1.35) * 0.6;
@@ -264,18 +272,26 @@ function collideWall(track, car, live) {
     return;
   }
 
-  car.vx -= ox * vn * 1.12;
-  car.vy -= oy * vn * 1.12;
+  endDrift(car); car.boost = 0;
+  if (vn > 1.2) car.daze = Math.min(T.dazeMax, Math.max(car.daze, vn * T.dazePer));
+  // slide along the wall: normal part reflected, the rest scrubbed by impact and friction, but
+  // never below a crawl so that a car cannot be glued in place
+  car.vx -= ox * vn; car.vy -= oy * vn;
   const vt = Math.sqrt(car.vx * car.vx + car.vy * car.vy);
-  scaleTo(car, Math.max(0, vt - vn * 0.35 - (vt > 8 ? T.wallFriction * DT : 0)));
+  if (vt > 5) scaleTo(car, Math.max(5, vt - vn * T.wallLoss - T.wallFriction * DT));
+  car.vx -= ox * vn * T.wallBounce; car.vy -= oy * vn * T.wallBounce;
 
-  // ease the nose back along the wall so the car slides instead of digging in
+  // swing the nose along the wall so the car slides instead of digging in; at a crawl it always
+  // swings toward the lap direction, whatever is being held, so nobody ends up stuck
   const cosH = dcos(car.heading), sinH = dsin(car.heading);
   const into = cosH * ox + sinH * oy;
-  if (into > 0) {
-    const fwd = cosH * track.tx[i] + sinH * track.ty[i] >= 0 ? 1 : -1;
+  const facing = cosH * track.tx[i] + sinH * track.ty[i];
+  const crawl = sp < 12;
+  if (into > 0 || (facing < 0 && crawl)) {
+    const fwd = facing >= 0 || crawl ? 1 : -1;
     // left wall while facing forward → rotate right (+heading)
-    car.heading = wrapAngle(car.heading + side * fwd * (into * 5 + 0.6) * DT);
+    car.heading = wrapAngle(car.heading + side * fwd * (Math.max(0, into) * 5 + (crawl ? 2 : 0.6)) * DT);
+    if (crawl && facing < 0) scaleTo(car, Math.min(sp, 2)); // hold still while it comes round
   }
 
   if (live) {
@@ -319,7 +335,7 @@ function advance(track, car, sPrev) {
     car.finished = true;
     car.finishMs = ms;
     car.events.push({ t: 'finish', ms });
-    car.drifting = false; car.driftDir = 0; car.charge = 0; car.chargeTier = 0;
+    endDrift(car);
   }
 }
 

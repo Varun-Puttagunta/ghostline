@@ -5,6 +5,7 @@ import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzip } from 'node:zlib';
+import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 
 import { dayNumber, dayKey as dayKeyOf } from '../public/shared/day.js';
@@ -183,6 +184,10 @@ export async function createServer({
       entries = entries.slice(0, 200)
         .concat(sampleEvenly(entries.slice(200), MAX_ENTRIES_SENT - 200));
     }
+    // a player's id is their only credential: everyone else sees a one-way alias
+    const me = url.searchParams.get('me');
+    entries = entries.map((e) => (e.id === me ? e
+      : { ...e, id: 'p:' + createHash('sha256').update(e.id).digest('hex').slice(0, 16) }));
     const crashes = sampleEvenly([...day.crashes.values()].flat(), MAX_CRASHES_SENT);
     return { entries, crashes };
   }

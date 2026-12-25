@@ -177,7 +177,11 @@ test('data survives a restart', { skip }, async () => {
   await app.close();
   app = await start();
   const data = await board();
-  assert.ok(data.entries.some((e) => e.id === 'test:player1'));
+  // ids are credentials: other players only ever see a one-way alias
+  assert.ok(!data.entries.some((e) => e.id === 'test:player1'));
+  assert.ok(data.entries.every((e) => /^p:[0-9a-f]{16}$/.test(e.id)));
+  const mine = JSON.parse((await raw('GET', `/api/board?day=${today.key}&me=test:player1`)).text);
+  assert.ok(mine.entries.some((e) => e.id === 'test:player1'));
   assert.equal(data.crashes.length, 80);
   const files = await readdir(path.join(tmp, 'data'));
   assert.ok(files.includes(`day-${today.key}.json`));

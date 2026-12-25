@@ -6,7 +6,7 @@ import { hashString, makeRng } from './rng.js';
 import { daySeed } from './day.js';
 import { calibrationLap, bestLap } from './bot.js';
 
-export const TRACK_VERSION = 1;
+export const TRACK_VERSION = 2;
 
 const SHOULDER = 3;
 const WALL_GAP = 6;       // clear space between walls of different stretches

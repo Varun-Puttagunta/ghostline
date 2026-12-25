@@ -77,24 +77,30 @@ try {
   assert.ok(Math.sin(h1 - h0) < 0, 'canvas y points down, so a left turn lowers the heading');
 
   say('wall → wreck → automatic restart, crash remembered');
-  // straight on at full speed until a wall stops us, then a hard turn if it only scrapes
-  await page.keyboard.press('KeyR');
+  // only a fast, nearly square hit ends the lap: search the sim for inputs that produce one, then drive them
+  const found = await S(page, async () => {
+    const { createCar, stepCar } = await import('./shared/sim.js');
+    const track = __gl.state.track;
+    for (let wait = 0; wait <= 1500; wait += 15) {
+      for (const turn of [0, 1, 2, 5, 6]) {
+        const inputs = new Uint8Array(wait + 600);
+        inputs.fill(turn, wait);
+        const car = createCar(track);
+        for (let k = 0; k < inputs.length && !car.wrecked && !car.finished; k++) { stepCar(track, car, inputs[k]); car.events.length = 0; }
+        if (car.wrecked) { __gl.game.autopilot(inputs); return true; }
+      }
+    }
+    return false;
+  });
+  assert.ok(found, 'some input sequence wrecks the car');
   await S(page, () => {
     window.__attempt = __gl.state.day.attempts;
     window.__modes = [];
     const seen = () => { const m = __gl.game.mode; if (window.__modes.at(-1) !== m) window.__modes.push(m); requestAnimationFrame(seen); };
     seen();
   });
-  const t0 = Date.now();
-  while (Date.now() - t0 < 90000 && !(await S(page, () => window.__modes.includes('wreck')))) {
-    // wait for speed, then yank the wheel into the nearest wall
-    if (await S(page, () => __gl.game.mode === 'race' && __gl.game.car.speed > 33)) {
-      await page.keyboard.down('ArrowLeft');
-      await page.waitForTimeout(1200);
-      await page.keyboard.up('ArrowLeft');
-    }
-    await page.waitForTimeout(60);
-  }
+  await page.keyboard.press('KeyR');
+  await page.waitForFunction(() => window.__modes.includes('wreck'), null, { timeout: 30000 });
   await page.waitForFunction(() => __gl.state.day.attempts > window.__attempt && ['count', 'race'].includes(__gl.game.mode), null, { timeout: 8000 });
   assert.ok(await S(page, () => window.__modes.includes('wreck')), 'hit a wall hard enough to wreck');
   const mark = await S(page, () => __gl.state.day.crashes.find((c) => c.k === 'w'));

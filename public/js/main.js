@@ -249,6 +249,7 @@ function startRace() {
   flushAttempt();
   syncDecals();
   S.result = null;
+  adoptOwnEntry();
   S.current = ghostForAttempt();
   S.day.attempts++;
   lastScrape = null;
@@ -291,6 +292,7 @@ const hooks = {
 };
 
 function finishLap(inputs, liveMs) {
+  adoptOwnEntry();
   const analysis = analyzeReplay(S.track, inputs);
   const valid = analysis.ok;
   const timeMs = valid ? analysis.timeMs : liveMs;
@@ -312,7 +314,7 @@ function finishLap(inputs, liveMs) {
     if (busted) S.day.busted += passed;
     try { Promise.resolve(S.net.submitRun({ name: profile.name, country: profile.country, timeMs, replay })).catch(() => {}); } catch { /* offline */ }
   }
-  if (cur?.pinned) S.pin = null;
+  if (cur?.pinned || cur?.self) S.pin = null;
   const next = nextTarget();
   const { rank, total } = bestMs() == null ? { rank: '–', total: board().length } : rankOfTime(board(), bestMs(), S.net.myId);
   S.result = {
@@ -392,7 +394,8 @@ function fillSheet() {
     }
     const { rank, total } = rankOfTime(board(), best.timeMs, S.net.myId);
     const percentile = percentileLabel(rank, total);
-    const url = location.href.split('#')[0];
+    // inside an embedding host the frame URL is not a link anyone can open
+    const url = typeof window.claude?.use === 'function' ? '' : location.href.split('#')[0];
     body.replaceChildren(shareView({
       dayNum: S.dayNum, url,
       text: shareTextSafe({ dayNum: S.dayNum, timeMs: best.timeMs, percentile, busted: S.day.busted, trackName: S.track.name }),
@@ -595,6 +598,9 @@ function botsFor(track) {
 const breathe = () => new Promise((r) => { requestAnimationFrame(() => setTimeout(r, 0)); setTimeout(r, 120); });
 
 async function loadDay(num) {
+  try { game.stop(); } catch { /* not started */ }
+  clearTimers();
+  { const r = $('resume'); if (r) r.hidden = true; }
   S.ready = false;
   S.dayOver = false;
   const race = $('btn-race');
@@ -649,6 +655,21 @@ async function loadDay(num) {
 }
 
 let netTimer = 0;
+/** Other players' replays are unverified on some backends: check them a few at a time while idle. */
+let sweepTimer = 0;
+function sweep() {
+  if (sweepTimer || !S.ready || S.screen === 'race') return;
+  const e = board().find((x) => !x.bot && x.id !== S.net.myId && !verdicts.has(`${x.id}|${x.timeMs}|${x.replay.length}`));
+  if (!e) return;
+  if (!verified(e)) { boardMemo = null; S.net.reject?.(e.id); }
+  sweepTimer = setTimeout(() => {
+    sweepTimer = 0;
+    const before = boardMemo;
+    sweep();
+    if (!sweepTimer && before !== boardMemo && S.screen === 'title') refreshTitle();
+  }, 30);
+}
+
 function netChanged() {
   boardMemo = null;
   if (netTimer) return;
@@ -656,6 +677,7 @@ function netChanged() {
     netTimer = 0;
     if (!S.ready || S.screen === 'race') return; // the lap comes first; caught up at the next start
     adoptOwnEntry();
+    sweep();
     syncDecals();
     if (S.sheet === 'board' || S.sheet === 'countries') {
       if (!document.querySelector('.row-act')) fillSheet();
