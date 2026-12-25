@@ -1,0 +1,12 @@
+{
+  "name": "ghostline",
+  "version": "1.0.0",
+  "description": "GHOSTLINE — Daily Lap. One new track a day, the same for the whole world.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node server/server.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "engines": { "node": ">=20" }
+}

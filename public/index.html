@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>GHOSTLINE — Daily Lap</title>
+<meta name="claude:search" content="GHOSTLINE Daily Lap is a top-down browser drift racing game with one new procedurally generated circuit each day, the same for everyone. Players steer, drift and retry a 30-second lap, race the ghost of the driver ranked just above them, and climb a daily leaderboard with a country battle and a shareable lap card. Dark night-circuit look with glowing light trails. Similar genre: daily challenge time-trial arcade racer.">
+<meta name="description" content="One new night circuit a day, the same for the whole world. Hunt the ghost ranked just above you.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#04060b">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2304060b'/%3E%3Cpath d='M3 22h13' stroke='%23b9a8ff' stroke-width='3' stroke-linecap='round' opacity='.45'/%3E%3Cpath d='M3 16h12' stroke='%23b9a8ff' stroke-width='3' stroke-linecap='round' opacity='.75'/%3E%3Cpath d='M29 16 15 8.5v15z' fill='%23fff'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&amp;display=swap" media="print" onload="this.media='all'">
+<style>html,body{margin:0;height:100%;background:#04060b;color:#eef2ff}[hidden]{display:none!important}</style>
+<link rel="stylesheet" href="./css/style.css">
+<link rel="modulepreload" href="./js/main.js">
+<link rel="modulepreload" href="./js/game.js">
+<link rel="modulepreload" href="./js/render.js">
+<link rel="modulepreload" href="./shared/track.js">
+<link rel="modulepreload" href="./shared/bot.js">
+<link rel="modulepreload" href="./shared/sim.js">
+</head>
+<body data-screen="title">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-ghost" viewBox="0 0 24 24"><path d="M12 2.5c-4.7 0-7.5 3.6-7.5 8.3V21l2.6-2 2.4 2 2.5-2 2.5 2 2.4-2 2.6 2V10.8c0-4.7-2.8-8.3-7.5-8.3z" fill="currentColor"/><circle cx="9.3" cy="10.5" r="1.5" fill="#0a0c16"/><circle cx="14.7" cy="10.5" r="1.5" fill="#0a0c16"/></symbol>
+  <symbol id="i-retry" viewBox="0 0 24 24"><path d="M19 12a7 7 0 1 1-2.3-5.2M19 3.5V8h-4.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>
+  <symbol id="i-left" viewBox="0 0 24 24"><path d="M15.5 4 6 12l9.5 8z" fill="currentColor"/></symbol>
+  <symbol id="i-right" viewBox="0 0 24 24"><path d="M8.5 4 18 12l-9.5 8z" fill="currentColor"/></symbol>
+</svg>
+
+<canvas id="view" aria-label="Race view"></canvas>
+<div class="scrim" aria-hidden="true"></div>
+
+<!-- touch pads sit under the HUD buttons -->
+<div id="touch" aria-hidden="true">
+  <div class="pad pad-l"><svg><use href="#i-left"/></svg></div>
+  <div class="pad pad-r"><svg><use href="#i-right"/></svg></div>
+  <div class="pad pad-d"><span>DRIFT</span></div>
+</div>
+
+<section id="hud" aria-label="Race">
+  <div class="rail" aria-hidden="true"><i class="rail-me"></i><i class="rail-ghost"></i></div>
+  <div class="hud-top">
+    <div class="hunt" id="hud-hunt"><small>HUNTING</small><b></b><time></time></div>
+    <div class="clock"><time id="hud-time">0:00.0</time><span id="hud-delta" hidden></span><span id="hud-split"></span></div>
+    <div class="hud-btns">
+      <button class="icon" id="btn-retry" aria-label="Restart lap (R)"><svg><use href="#i-retry"/></svg></button>
+      <button class="icon" id="btn-menu" aria-label="Back to title (Esc)"><svg><use href="#i-menu"/></svg></button>
+    </div>
+  </div>
+  <div class="charge" aria-hidden="true"><i class="charge-fill"></i><u></u><u></u></div>
+  <div class="speed" aria-hidden="true"><b id="hud-speed">0</b> km/h</div>
+  <p class="keys">← → steer · SPACE drift · R retry</p>
+  <p id="hud-tip" role="status"></p>
+  <div id="count" aria-hidden="true"></div>
+</section>
+
+<main id="title">
+  <div class="brand">
+    <h1 data-t="GHOSTLINE">GHOSTLINE</h1>
+    <p class="day"><b id="t-day">DAILY LAP</b><span id="t-track">Building today’s circuit…</span></p>
+  </div>
+  <div class="grid">
+    <p class="status" id="t-status">&nbsp;</p>
+    <div class="huntline" id="t-hunt"></div>
+    <div id="welcome" hidden>
+      <div class="field"><label for="w-name">Your name on the board</label><input id="w-name" maxlength="14" autocomplete="off" spellcheck="false" enterkeyhint="go"></div>
+      <div class="field"><label id="w-country-l">Racing for</label><div id="w-country"></div></div>
+    </div>
+    <button class="race" id="btn-race" disabled><span>RACE</span></button>
+    <nav class="links" aria-label="Menu">
+      <button id="nav-board">Leaderboard</button>
+      <button id="nav-countries">Countries</button>
+      <button id="nav-track">Track</button>
+      <button id="nav-settings">Settings</button>
+    </nav>
+    <p class="foot"><span class="chip" id="t-net"><i></i><span>Solo</span></span><span>Next circuit in <time id="t-next">--:--:--</time></span></p>
+  </div>
+  <aside id="t-tower" aria-label="Around you on the board"></aside>
+</main>
+
+<section id="finish" aria-label="Lap result" hidden>
+  <div class="f-head">
+    <div><small id="f-kicker">LAP TIME</small><time id="f-time">0:00.0</time></div>
+    <div class="f-rank"><b id="f-rank">#–</b><span id="f-pct"></span></div>
+  </div>
+  <div class="f-deltas" id="f-deltas"></div>
+  <div class="tower" id="f-tower"></div>
+  <div class="f-next" id="f-next"></div>
+  <div class="f-btns">
+    <button class="race" id="f-retry"><span>RETRY</span></button>
+    <div class="links">
+      <button id="f-share">Share</button><button id="f-board">Board</button><button id="f-track">Track</button><button id="f-home">Title</button>
+    </div>
+  </div>
+</section>
+
+<div id="stamp" aria-hidden="true" hidden><div class="stamp-in"><span class="stamp-a">GHOST</span><span class="stamp-b">BUSTED</span><p><s></s></p></div></div>
+
+<section id="mapbar" hidden aria-label="Track memory">
+  <div><h2 id="m-title"></h2><p id="m-count"></p><p class="legend"><span><i class="lx">✕</i> wreck</span><span><i class="ls"></i> wall scrape</span></p></div>
+  <button class="icon" id="m-close" aria-label="Close track"><svg><use href="#i-close"/></svg></button>
+</section>
+
+<section class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden>
+  <div class="sheet-in">
+    <header><h2 id="sheet-title"></h2><button class="icon" id="sheet-close" aria-label="Close"><svg><use href="#i-close"/></svg></button></header>
+    <div id="sheet-body"></div>
+  </div>
+</section>
+
+<button id="resume" hidden><b>PAUSED</b><span>Tap to resume</span></button>
+<div id="toast" role="status"></div>
+<noscript><p style="position:fixed;inset:0;display:grid;place-items:center;margin:0">GHOSTLINE needs JavaScript to run.</p></noscript>
+<script type="module" src="./js/main.js"></script>
+</body>
+</html>

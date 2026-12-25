@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>GHOSTLINE share card — dev harness (not shipped)</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&display=swap">
+<style>
+  body { background:#222; color:#ddd; font:14px system-ui; margin:16px; }
+  canvas { width:600px; height:750px; display:block; margin:8px 0; }
+  pre { background:#111; padding:8px; width:584px; }
+</style>
+</head>
+<body>
+<p>Hash params: <code>#day=12&amp;me=3&amp;name=Vee&amp;cc=NZ&amp;busted=5&amp;standin=1</code> (me = bot index in the sorted list)</p>
+<div id="out">rendering…</div>
+<script type="module">
+import { renderShareCard, shareText } from '../public/js/sharecard.js';
+
+const q = new URLSearchParams(location.hash.slice(1));
+const day = Number(q.get('day') || 12);
+
+/* ---- stand-in track + synthetic laps (used until the real core exists) ---- */
+function standIn(dayNum) {
+  const n = 1200, cx = new Float64Array(n), cy = new Float64Array(n), tx = new Float64Array(n),
+    ty = new Float64Array(n), nx = new Float64Array(n), ny = new Float64Array(n), hw = new Float64Array(n);
+  const f = (u) => {
+    const t = u * Math.PI * 2;
+    const r = 150 + 42 * Math.sin(3 * t + dayNum) + 22 * Math.cos(5 * t + dayNum * 2);
+    return [r * Math.cos(t) * 1.25, r * Math.sin(t) * 0.85];
+  };
+  for (let i = 0; i < n; i++) {
+    [cx[i], cy[i]] = f(i / n);
+    const a = f((i + 1) / n), b = f((i - 1) / n);
+    const dx = a[0] - b[0], dy = a[1] - b[1], l = Math.hypot(dx, dy);
+    tx[i] = dx / l; ty[i] = dy / l; nx[i] = ty[i]; ny[i] = -tx[i];
+    hw[i] = 6.5 + Math.sin(i / 60);
+  }
+  return { day: dayNum, seed: dayNum * 7919, name: 'Kestrel Bend', hue: (dayNum * 67) % 360, n, cx, cy, tx, ty, nx, ny, hw, checkpoints: [400, 800] };
+}
+function fakeLap(tr, timeMs, phase, stopAt = 1) {
+  const m = Math.floor(timeMs / 1000 * 60);
+  const px = new Float32Array(m), py = new Float32Array(m), pflag = new Uint8Array(m);
+  let s = 0;
+  for (let i = 0; i < m; i++) {
+    const u = (i / (m - 1)) * stopAt;
+    s = u * (tr.n - 1);
+    const k = Math.floor(s), o = 3.5 * Math.sin(u * 37 + phase) + 0.0;
+    px[i] = tr.cx[k] + tr.nx[k] * o; py[i] = tr.cy[k] + tr.ny[k] * o;
+    const d = Math.sin(u * 31 + phase);
+    pflag[i] = (d > 0.75 ? 1 : 0) | (d < -0.7 ? 2 : 0);
+  }
+  return { ok: true, timeMs, splits: [timeMs * 0.32 | 0, timeMs * 0.66 | 0], px, py, pflag };
+}
+
+async function realData() {
+  const { generateTrack } = await import('../public/shared/track.js');
+  const { analyzeReplay, decodeReplay } = await import('../public/shared/replay.js');
+  const { generateBots } = await import('../public/shared/bot.js');
+  const track = generateTrack(day);
+  const bots = generateBots(track);
+  const me = Math.min(bots.length - 1, Number(q.get('me') || 0));
+  const run = (b) => analyzeReplay(track, decodeReplay(b.replay));
+  const analysis = run(bots[me]);
+  const ghost = me > 0 ? run(bots[me - 1]) : (bots[1] ? run(bots[1]) : null);
+  const crashes = [];
+  // scatter believable decals: clustered around a few problem corners (seeded, demo only)
+  let seed = day * 9301 + 7;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const tight = Array.from({ length: track.n }, (_, i) => i).sort((a, b) => Math.abs(track.curv[b]) - Math.abs(track.curv[a]) || a - b);
+  const hot = [];
+  for (const i of tight) if (hot.every((h) => Math.abs(h - i) > 90) && hot.push(i) === 5) break;
+  for (let i = 0; i < 220; i++) {
+    const c = hot[Math.floor(rnd() * rnd() * hot.length)];
+    const k = (c + Math.round((rnd() - 0.3) * 50) + track.n) % track.n;
+    const side = track.curv[c] > 0 ? -1 : 1;
+    const o = side * (track.hw[k] + rnd() * 3.5);
+    crashes.push({ x: Math.round((track.cx[k] + track.nx[k] * o) * 10), y: Math.round((track.cy[k] + track.ny[k] * o) * 10), h: Math.floor(rnd() * 360), k: rnd() < 0.3 ? 'w' : 's' });
+  }
+  return { track, analysis, ghost, timeMs: bots[me].timeMs, rank: me + 1, total: bots.length, crashes, source: 'real core' };
+}
+
+let data = null;
+if (!q.get('standin')) {
+  try { data = await realData(); } catch (e) { console.warn('real core unavailable:', e.message); }
+}
+if (!data) {
+  const track = standIn(day);
+  data = { track, analysis: fakeLap(track, 31482, 0), ghost: fakeLap(track, 31311, 1.3), timeMs: 31482, rank: 7, total: 163, crashes: undefined, source: 'stand-in' };
+}
+try {
+  await Promise.all([500, 600, 700].map((w) => document.fonts.load(`${w} 100px "Barlow Condensed"`)));
+} catch { /* fallback stack */ }
+
+const pct = `top ${Math.max(1, Math.ceil((data.rank / data.total) * 100))}%`;
+const busted = Number(q.get('busted') ?? 5);
+const t0 = performance.now();
+const canvas = renderShareCard({
+  track: data.track, analysis: data.analysis, ghostAnalysis: data.ghost, dayNum: day, timeMs: data.timeMs,
+  rank: data.rank, total: data.total, percentile: pct, name: q.get('name') ?? 'Night Heron',
+  country: q.get('cc') ?? 'NZ', busted, crashes: data.crashes,
+});
+const ms = Math.round(performance.now() - t0);
+const pre = document.createElement('pre');
+pre.textContent = `${data.source} · rendered in ${ms} ms\n\n` +
+  shareText({ dayNum: day, timeMs: data.timeMs, percentile: pct, busted, trackName: data.track.name });
+document.getElementById('out').replaceChildren(canvas, pre);
+window.cardInfo = { source: data.source, ms, text: pre.textContent };
+window.cardCanvas = canvas;
+window.cardReady = true;
+</script>
+</body>
+</html>

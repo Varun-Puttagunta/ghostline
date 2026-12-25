@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GHOSTLINE audio demo</title>
+<link rel="icon" href="data:,">
+<style>
+  body { background:#07090d; color:#cfe; font:14px/1.5 system-ui,sans-serif; margin:16px; max-width:640px }
+  button { background:#121a24; color:#cfe; border:1px solid #2b3d52; padding:8px 12px; margin:3px; border-radius:6px }
+  label { display:flex; gap:10px; align-items:center } label span { width:90px } input[type=range] { flex:1 }
+  output { width:52px; text-align:right; font-variant-numeric:tabular-nums }
+</style>
+</head>
+<body>
+<h3>GHOSTLINE audio demo</h3>
+<p><button id="unlock">unlock</button> <button id="stop">stopAll</button>
+   <label><input type="checkbox" id="sfx" checked> sfx</label>
+   <label><input type="checkbox" id="music"> music</label>
+   <label><span>seed</span><input type="number" id="seed" value="1"></label></p>
+<div id="events"></div>
+<h4>continuous</h4>
+<label><input type="checkbox" id="active"> active (racing)</label>
+<label><input type="checkbox" id="drifting"> drifting</label>
+<label><input type="checkbox" id="shoulder"> shoulder surface</label>
+<div id="sliders"></div>
+<p id="status"></p>
+<script type="module">
+import { createAudio } from '../public/js/audio.js';
+window.__GL_AUDIO_DEBUG = true;
+const audio = window.audio = createAudio();
+const $ = (id) => document.getElementById(id);
+
+const EVENTS = [
+  ['count'], ['go'], ['cp'], ['cp', { ahead: true }], ['cp', { ahead: false }], ['finish'], ['pb'], ['busted'],
+  ['newTarget'], ['wreck'], ['scrape', { sp: 10 }], ['scrape', { sp: 40 }], ['boost', { tier: 1 }],
+  ['boost', { tier: 2 }], ['boost', { tier: 3 }], ['pad'], ['tier', { tier: 1 }], ['tier', { tier: 2 }],
+  ['tier', { tier: 3 }], ['offtrack'], ['ui'],
+];
+for (const [name, data] of EVENTS) {
+  const b = document.createElement('button');
+  b.className = 'ev';
+  b.textContent = data ? `${name} ${JSON.stringify(data)}` : name;
+  b.onclick = () => { audio.unlock(); audio.event(name, data); };
+  $('events').append(b);
+}
+
+const SLIDERS = { speed: [0, 55, 0.5], slip: [-1, 1, 0.01], charge: [0, 1, 0.01], chargeTier: [0, 3, 1], boost: [0, 2, 0.05] };
+for (const [name, [min, max, step]] of Object.entries(SLIDERS)) {
+  const l = document.createElement('label');
+  l.innerHTML = `<span>${name}</span><input type="range" id="${name}" min="${min}" max="${max}" step="${step}"><output></output>`;
+  $('sliders').append(l);
+  $(name).value = 0;
+}
+
+const enable = () => audio.setEnabled($('sfx').checked, $('music').checked);
+$('sfx').onchange = enable;
+$('music').onchange = enable;
+$('seed').onchange = () => audio.setSeed(Number($('seed').value));
+$('unlock').onclick = () => { enable(); audio.unlock(); };
+$('stop').onclick = () => { $('active').checked = false; audio.stopAll(); };
+
+(function frame() {
+  const s = {};
+  for (const name of Object.keys(SLIDERS)) {
+    s[name] = Number($(name).value);
+    $(name).nextElementSibling.textContent = s[name];
+  }
+  s.drifting = $('drifting').checked;
+  s.surface = $('shoulder').checked ? 1 : 0;
+  s.active = $('active').checked;
+  audio.update(s);
+  const d = audio._debugState();
+  $('status').textContent = `context ${d.state} · music ${d.music ? 'step ' + d.step : 'off'} · peak ${audio._debugPeak().toFixed(3)}`;
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

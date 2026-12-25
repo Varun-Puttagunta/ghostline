@@ -1,0 +1,125 @@
+<!doctype html>
+<!-- Dev harness for public/js/render.js. Not shipped. Serve the repo root and open tools/render-demo.html#day-3
+     Keys/hash: #day-N picks the day. Buttons switch modes. window.demo is driven by tools/render-demo.mjs. -->
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>render demo</title>
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}canvas{position:fixed;inset:0;width:100%;height:100%}
+#b{position:fixed;left:8px;bottom:8px;display:flex;gap:4px;font:12px sans-serif}.shot #b{display:none}</style>
+<canvas id="c"></canvas>
+<div id="b"></div>
+<script type="module">
+import { generateTrack } from '../public/shared/track.js';
+import { createCar, stepCar } from '../public/shared/sim.js';
+import { decodeReplay, analyzeReplay } from '../public/shared/replay.js';
+import { generateBots } from '../public/shared/bot.js';
+import { createRenderer } from '../public/js/render.js';
+
+const day = +(location.hash.match(/day-(\d+)/)?.[1] || 1);
+const track = generateTrack(day), bots = generateBots(track);
+const R = createRenderer(document.getElementById('c'));
+R.setTrack(track);
+const inputs = bots.map((b) => decodeReplay(b.replay));
+let mode = 'race', cameraMode = 'chase', pi = 0, gi = 1, headStart = 0, manual = false, label = bots[1].name;
+let car, ghost, extras = [], tick = 0, events = [], playerPath = null, override = null, keys = 0, human = false, quiet = false;
+
+function reset() {
+  car = createCar(track); ghost = createCar(track); tick = 0; events = [];
+  for (let i = 0; i < headStart; i++) stepCar(track, ghost, inputs[gi][i] || 0);
+  extras = [];
+  if (mode === 'attract') for (let k = 0; k < 4; k++) {
+    const e = createCar(track); e._in = inputs[(k * 2 + 1) % inputs.length]; e._t = 0;
+    extras.push(e);
+  }
+  R.resetRun();
+}
+function step(n) {
+  for (let i = 0; i < n; i++) {
+    let inp = human ? keys : inputs[pi][tick] || 0;
+    if (override) inp = override(car, tick, inp);
+    stepCar(track, car, inp);
+    stepCar(track, ghost, inputs[gi][tick + headStart] || 0);
+    for (const e of extras) { stepCar(track, e, e._in[e._t++] || 0); e.events.length = 0; }
+    ghost.events.length = 0;
+    tick++;
+  }
+  events = car.events.splice(0);
+  if (!quiet) for (const e of events) if (e.t === 'wreck' || e.t === 'scrape')
+    R.addDecal({ x: Math.round(e.x * 10), y: Math.round(e.y * 10), h: Math.round(e.h * 57.3), k: e.t[0] });
+}
+function draw(dtMs) {
+  const keep = car.chargeTier;
+  if (demo.forceTier && car.drifting) car.chargeTier = demo.forceTier;
+  const base = { mode, events, dtMs, nowMs: performance.now(), cameraMode, playerPath };
+  if (mode === 'attract') R.frame({ ...base, car: null, ghost: null, extras });
+  else if (mode === 'overview') R.frame({ ...base, car: null, ghost: null, ghostLabel: '' });
+  else R.frame({ ...base, car, ghost: demo.noGhost ? null : ghost, ghostLabel: label });
+  car.chargeTier = keep;
+}
+// synthetic worldwide memory: two bad corners plus a scatter everywhere
+function fakeCrashes(n = 600, seed = 7) {
+  let s = seed; const r = () => (s = (s * 48271) % 2147483647) / 2147483647, out = [];
+  const k = [...track.curv].map((c, i) => [Math.abs(c), i]).sort((a, b) => b[0] - a[0]);
+  const A = k[0][1], B = (k.find(([, i]) => { const d = Math.abs(i - A); return Math.min(d, track.n - d) > 200; }) || k[9])[1];
+  for (let q = 0; q < n; q++) {
+    const u = r(), g = () => (r() + r() + r() - 1.5) * 2;
+    let i = u < 0.42 ? A + 6 + g() * 9 : u < 0.66 ? B + 6 + g() * 8 : r() * track.n;
+    i = ((Math.round(i) % track.n) + track.n) % track.n;
+    const wreck = r() < 0.62, sd = Math.abs(track.curv[i]) > 0.01 ? -Math.sign(track.curv[i]) : r() < 0.5 ? 1 : -1;
+    const lat = sd * (track.hw[i] + track.shoulder - 1.1 - (wreck ? r() * r() * 5 : 0));
+    out.push({ x: Math.round((track.cx[i] + track.nx[i] * lat) * 10), y: Math.round((track.cy[i] + track.ny[i] * lat) * 10),
+      h: Math.round(Math.atan2(track.ty[i], track.tx[i]) * 57.3 + (wreck ? (r() - 0.5) * 120 : 0)), k: wreck ? 'w' : 's' });
+  }
+  return out;
+}
+const demo = window.demo = {
+  R, track, bots, fakeCrashes, noGhost: false, forceTier: 0,
+  get car() { return car; }, get ghost() { return ghost; }, get tick() { return tick; },
+  set(o) {
+    if ('mode' in o) mode = o.mode; if ('cameraMode' in o) cameraMode = o.cameraMode;
+    if ('player' in o) pi = o.player; if ('ghost' in o) { gi = o.ghost; label = bots[gi].name; }
+    if ('headStart' in o) headStart = o.headStart; if ('override' in o) override = o.override;
+    if ('noGhost' in o) demo.noGhost = o.noGhost; if ('manual' in o) manual = o.manual;
+    if (o.paths) { R.setGhostPath(analyzeReplay(track, inputs[gi])); playerPath = analyzeReplay(track, inputs[pi]); }
+    reset();
+  },
+  // find the tick where cond(car, ghost, tick) first holds, then replay up to it, rendering the last ~3 s at 60 fps
+  runUntil(cond, maxTicks = 5200) {
+    manual = true; quiet = true;
+    let hit = -1;
+    while (tick < maxTicks) { step(2); if (cond(car, ghost, tick)) { hit = tick; break; } }
+    quiet = false;
+    const end = hit < 0 ? 600 : hit;
+    reset();
+    while (tick < end) { step(2); if (tick > end - 360) draw(1000 / 60); }
+    return hit;
+  },
+  advance(frames) { manual = true; for (let i = 0; i < frames; i++) { step(2); draw(1000 / 60); } },
+  bench(frames) {
+    manual = true;
+    const ts = [];
+    for (let i = 0; i < frames; i++) { step(2); const t0 = performance.now(); draw(1000 / 60); ts.push(performance.now() - t0); }
+    ts.sort((a, b) => a - b);
+    return { mean: ts.reduce((a, b) => a + b) / frames, p50: ts[frames >> 1], p95: ts[(frames * 0.95) | 0], max: ts[frames - 1] };
+  },
+};
+addEventListener('resize', () => { R.resize(); if (manual) draw(0); });
+const KEY = { ArrowLeft: 1, ArrowRight: 2, a: 1, d: 2, ' ': 4 };
+addEventListener('keydown', (e) => { if (e.key === 'r') reset(); if (KEY[e.key]) { human = true; keys |= KEY[e.key]; } });
+addEventListener('keyup', (e) => { if (KEY[e.key]) keys &= ~KEY[e.key]; });
+for (const [n, f] of Object.entries({
+  race: () => demo.set({ mode: 'race' }), north: () => demo.set({ mode: 'race', cameraMode: cameraMode === 'north' ? 'chase' : 'north' }),
+  overview: () => demo.set({ mode: 'overview', paths: true }), attract: () => demo.set({ mode: 'attract' }),
+  decals: () => R.setDecals(fakeCrashes(600)), low: () => R.setQuality('low'),
+})) { const b = document.createElement('button'); b.textContent = n; b.onclick = () => { manual = false; f(); }; document.getElementById('b').append(b); }
+reset();
+let last = performance.now(), acc = 0;
+(function loop(now) {
+  requestAnimationFrame(loop);
+  if (manual) return;
+  const dt = Math.min(100, now - last); last = now; acc += dt * 0.12;
+  const n = Math.floor(acc); acc -= n;
+  step(n); draw(dt);
+  if (car.tick > 5000 || (car.finished && car.tick * 25 / 3 > car.finishMs + 3000)) reset();
+})(last);
+window.demoReady = true;
+</script>
